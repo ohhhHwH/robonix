@@ -19,6 +19,7 @@ resolves the fused top-k back to concrete items (memory nodes or saved plans).
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -151,6 +152,38 @@ def _jaccard(a: Set, b: Set) -> float:
         return 0.0
     union = len(a | b)
     return len(a & b) / union if union else 0.0
+
+
+# A contiguous run of CJK ideographs — a Chinese object label like "包"/"地球仪".
+_CJK_RUN = re.compile(r"[一-鿿]+")
+# Common query words that are never object labels.
+_QUERY_STOP = {
+    "a", "an", "the", "is", "are", "was", "were", "of", "to", "in", "on",
+    "at", "for", "with", "and", "or", "where", "what", "which", "who",
+    "there", "near", "next", "my", "our", "do", "does", "did", "have",
+    "has", "that", "this", "it", "i", "you",
+}
+
+
+def _query_object_tokens(query: str) -> List[str]:
+    """Candidate object labels carried verbatim in a query.
+
+    A bare object-lookup query ("包", "地球仪", "red cup") names its target
+    directly.  Surface those names so the tag route compares object nodes
+    against object nodes instead of the bare "observe" default, which Jaccard
+    otherwise rewards in minimal single-tag grid/place nodes.
+    """
+    toks: List[str] = []
+    for run in _CJK_RUN.findall(query):
+        if run not in toks:
+            toks.append(run)
+    for w in query.lower().split():
+        w = w.strip(".,!?;:()[]{}\"'")
+        if len(w) < 2 or w in _QUERY_STOP:
+            continue
+        if w not in toks:
+            toks.append(w)
+    return toks
 
 
 # ── Router ──────────────────────────────────────────────────────────────
@@ -318,7 +351,11 @@ class FusedSearch:
         ranking: List[str] = []
         if self._vectors is not None and node_ids:
             scored = self._vectors.search(query, node_ids, top_k=overfetch, alpha=1.0)
-            ranking.extend(str(nid) for nid, _ in scored)
+            # A query whose terms match nothing (e.g. "黑色背包" — a single CJK
+            # run that no summary contains) yields all-zero BM25 scores; ranking
+            # those arbitrary-order zeros would let grid cells outvote the tag
+            # route in RRF.  Keep only genuine term matches.
+            ranking.extend(str(nid) for nid, s in scored if s > 0.0)
         if self._ptdl is not None:
             # plan_entries is the domain/time-prefiltered set; the store's own
             # search() scans every entry, so restrict to it or a time filter
@@ -335,6 +372,17 @@ class FusedSearch:
             return []
         from .remember import _rule_based_tag_extraction
         query_tags = _rule_based_tag_extraction(LogRecord(level="Info", msg=query), None)
+        for tok in _query_object_tokens(query):
+            if tok not in query_tags.objects_present:
+                query_tags.objects_present.append(tok)
+        # A colour/sentence query ("黑色包", "我的包在哪") never equals a bare
+        # object label ("包"), so _query_object_tokens returns the whole CJK run
+        # as one token and the bag nodes are dropped.  Surface any observed
+        # object label that appears verbatim in the query, so those nodes stay
+        # candidates instead of degrading to place/grid nodes.
+        for label in self._known_object_labels(node_ids):
+            if label and label in query and label not in query_tags.objects_present:
+                query_tags.objects_present.append(label)
         q_tokens = _tag_tokens(query_tags)
         scored = []
         for nid in node_ids:
@@ -344,6 +392,18 @@ class FusedSearch:
             scored.append((str(nid), _jaccard(q_tokens, _tag_tokens(node.tags))))
         scored.sort(key=lambda x: x[1], reverse=True)
         return [doc for doc, s in scored if s > 0.0]
+
+    def _known_object_labels(self, node_ids: Set[int]) -> Set[str]:
+        """Every object label observed in the candidate set, deduped."""
+        labels: Set[str] = set()
+        for nid in node_ids:
+            node = self._graph.get_node(nid)
+            if node is None:
+                continue
+            for o in (node.tags.objects_present or []):
+                if o:
+                    labels.add(o)
+        return labels
 
     def _causal_ranking(self, seeds: List[str], node_ids: Set[int]) -> List[str]:
         """Boost pre-filtered candidates that are causally adjacent to the

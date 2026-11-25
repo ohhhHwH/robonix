@@ -388,3 +388,45 @@ class GraphStore:
 
         if self._nodes:
             self._next_id = max(self._next_id, max(self._nodes) + 1)
+            self._backfill_summary_zh()
+
+    def _backfill_summary_zh(self) -> None:
+        """Translate ``summary_zh`` that never went through the translator.
+
+        Nodes written before the translator was fixed stored ``summary_zh``
+        equal to the untranslated ``summary_en`` (the no-op fallback).  Re-run
+        the translation so the field holds Chinese.  Idempotent: a node whose
+        ``summary_zh`` already differs from ``summary_en`` is left alone, and
+        CJK sources pass through the translator unchanged, so real work is
+        paid only once per node.
+
+        ``place`` / ``path_segment`` summaries are structured descriptors
+        ("grid cell (0,0) center=… heading bucket N"), not free text — keep
+        them untranslated (and undo any earlier over-eager translation).
+        """
+        if self._translator is None:
+            return
+        changed = False
+        for node in self._nodes.values():
+            src = (node.summary_en or node.summary or "").strip()
+            if not src:
+                continue
+            nt = node.node_type.value if node.node_type else ""
+            if nt in (NodeType.PLACE.value, NodeType.PATH_SEGMENT.value):
+                if node.summary_zh != src:
+                    node.summary_zh = src
+                    changed = True
+                continue
+            # Re-translate when still untranslated (== source) or when an
+            # earlier translator left a <unk> glyph. sentencepiece renders
+            # <unk> as U+2047 "⁇"; some tokenizers use U+FFFD instead.
+            if (node.summary_zh and node.summary_zh != src
+                    and "⁇" not in node.summary_zh
+                    and "�" not in node.summary_zh):
+                continue
+            zh = self._translator.translate(src).strip()
+            if zh and zh != node.summary_zh:
+                node.summary_zh = zh
+                changed = True
+        if changed:
+            self._persist()

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -22,6 +23,9 @@ import numpy as np
 from .embedding_config import EmbeddingModelConfig, _hash_embedding
 
 log = logging.getLogger("scribe_mem")
+
+# A single CJK ideograph is a term (single-character Chinese labels like "包").
+_CJK_CHAR = re.compile(r"[一-鿿]")
 
 
 # ── Text Embedder ──────────────────────────────────────────────────────
@@ -174,11 +178,20 @@ class BM25Index:
             self.insert(nid, text)
 
     def _tokenize(self, text: str) -> List[str]:
-        """Simple tokenization: lowercase, strip punctuation, split whitespace."""
+        """Simple tokenization: lowercase, strip punctuation, split whitespace.
+
+        A lone CJK ideograph is a meaningful term (a single-character Chinese
+        object label like "包"), so it is kept; lone ASCII letters/digits are
+        noise and still dropped by the ``len(t) >= 2`` rule.
+        """
         # Remove common punctuation
         for ch in ".,!?;:()[]{}\"'":
             text = text.replace(ch, " ")
-        return [t for t in text.lower().split() if len(t) >= 2]
+        tokens = []
+        for t in text.lower().split():
+            if len(t) >= 2 or (len(t) == 1 and _CJK_CHAR.match(t)):
+                tokens.append(t)
+        return tokens
 
 
 # ── Vector Store ───────────────────────────────────────────────────────

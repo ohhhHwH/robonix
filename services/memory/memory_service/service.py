@@ -5,8 +5,6 @@ Entrypoint for rbnx boot: `python -m memory_service.service`
 
 MCP tools (registered under robonix/service/memory/ alongside memsearch):
   - robonix/service/memory/remember       — write structured MemoryNode
-  - robonix/service/memory/hybrid_search  — 3-stage hybrid retrieval (BM25+Embedding)
-  - robonix/service/memory/vector_search  — BGE-M3 semantic search (Milvus)
   - robonix/service/memory/promote        — promote short-term → long-term
 
 Runs in parallel with memsearch (save/search/compact) under the same
@@ -25,6 +23,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 # ── 0. Scribe logging setup ──────────────────────────────────────────────
@@ -100,6 +99,13 @@ IMAGES_DIR = str(Path(__file__).resolve().parent.parent / "data" / "images")
 # must survive a restart. Set MEMGRAPH_KEEP_DATA=1 to additionally preserve
 # the observation graph (e.g. debugging persistence bugs).
 _KEEP_DATA = os.environ.get("MEMGRAPH_KEEP_DATA", "0") in ("1", "true", "yes")
+
+# Set MEMGRAPH_DISABLE_PLAN_MEMORY=1 to stop persisting RTDL plan memory.
+# ptdl_remember (and mem_remember type=plan) become a no-op, so a plan is never
+# written to ptdl_store.json.  Used when plan self-pollution must be excluded
+# from retrieval experiments — with no plans saved, mem_search can't rank a
+# near-verbatim plan query above the objects the VLM should actually see.
+_DISABLE_PLAN_MEMORY = os.environ.get("MEMGRAPH_DISABLE_PLAN_MEMORY", "0") in ("1", "true", "yes")
 
 def _clean_slate() -> None:
     """Delete graph_store.json and all image directories from prior runs.
@@ -225,7 +231,8 @@ _vectors = VectorStore(alpha=0.3, embedding_enabled=_ENABLE_EMBEDDING,
 _timeline = ObjectTimeline()
 _images = ImageStore(mongo=_mongo)
 _remember_pipe = RememberPipeline(_graph, _tags, _vectors, _images,
-                                  object_timeline=_timeline)
+                                  object_timeline=_timeline,
+                                  translator=_translator)
 _retrieve_pipe = RetrievePipeline(_graph, _tags, _vectors, image_store=_images)
 _compact_pipe = CompactPipeline(_graph)
 
@@ -367,6 +374,35 @@ if _MCP_AVAILABLE:
         else:
             log.warning("MCP error: %s", message)
         return String(data=json.dumps({"error": message}))
+
+    def _std_time(ns: int) -> str:
+        """Render a nanosecond timestamp as local wall-clock time."""
+        return datetime.fromtimestamp(ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _compact_mem_search_text(result: dict) -> str:
+        """Render a mem_search result as a short plain-text block for Pilot.
+
+        The structured payloads (raw_log, tags, rtdl_plan, …) can push the
+        JSON into thousands of characters; Pilot's tool-result compaction then
+        truncates the head and drops the trailing ``vlm_answer``.  Keeping only
+        ``score`` + wall-clock time + ``summary_zh`` (+ the VLM verdict) is a
+        few hundred characters, so the VLM answer survives intact.
+        """
+        lines = []
+        for r in result.get("results", []):
+            kind = r.get("kind", "")
+            payload = r.get(kind) or {}
+            if kind == "plan":
+                summary = payload.get("query", "")
+            else:
+                summary = payload.get("summary_zh") or payload.get("summary", "")
+            lines.append(f"score {r.get('score')} "
+                         f"time {_std_time(r.get('timestamp', 0))} "
+                         f"summary {summary}")
+        vlm = result.get("vlm_answer", "")
+        if vlm:
+            lines.append(f"VLM {vlm}")
+        return "\n".join(lines)
 
     def _parse_json(data: str, *, ctx: str = "") -> dict | None:
         """Parse JSON from the wire, returning None on failure (error already emitted)."""
@@ -548,124 +584,6 @@ if _MCP_AVAILABLE:
                  request.session_id, request.plan_id, str(resp.node_id), summary)
         return _json_ok({"node_id": resp.node_id, "message": resp.message})
 
-    @_memory_svc.mcp("robonix/service/memory/hybrid_search")
-    async def _mcp_search(msg: String) -> String:
-        """Search the CKG memory using a 3-stage pipeline: tag filter → hybrid
-        BM25+embedding ranking → causal/time/weight filter.
-
-        Returns ONLY memories that were previously saved via remember.  If no
-        observations have been persisted (e.g. you looked but forgot to call
-        remember), this will return empty results.
-
-        Tags are used for O(1) inverted-index pre-filtering BEFORE vector
-        ranking.  Always set as many tag fields as the user's intent
-        implies — an empty TagFilter searches ALL nodes, which is slow
-        and noisy.
-
-        Request JSON schema:
-        {
-          "query":    "red cup in kitchen",          // required — semantic query
-          "top_k":    5,                              // default 5
-          "alpha":    0.3,                            // optional — BM25 weight (1.0=pure keyword, 0.0=pure semantic)
-          "tags": {                                    // optional — all fields optional (AND semantics)
-            "scene_type":     "kitchen",               // kitchen|living_room|workshop|bedroom|outdoor
-            "objects":        ["red cup"],             // intersection match
-            "action_type":    "grasp",                 // grasp|place|navigate|craft|observe
-            "success":        true,                    // true = only successes, false = only failures
-            "task_type":      "fetch",                 // fetch|build|explore|dialogue
-            "difficulty_max": "medium"                 // easy|medium|hard — filter ≤ this level
-          },
-          "time_range": {                              // optional — ns timestamps
-            "start_ts": 1765432100000000000,
-            "end_ts":   1765432200000000000             // 0 = no upper bound
-          },
-          "require_executable": false,                  // default false (Phase2)
-          "vlm_qa": false                                // if true, return VLM answer from node images
-        }
-
-        Response JSON:
-        {
-          "nodes": [
-            ...
-          ],
-          "vlm_answer": "There was a red cup on the kitchen counter."  // only when vlm_qa=true
-        }
-            {
-              "node_id": 42,
-              "summary": "successfully grasp red cup in kitchen",
-              "tags": {"scene_type": "kitchen", "action_type": "grasp", ...},
-              "spatial_data": {"objects": [...], "origin": "frame_from_scene"},
-              "weight": 0.5,
-              "timestamp": 1765432100123456789,
-              "raw_log": {"ts": ..., "level": "Info", "tag": "exec", "msg": "..."},
-              "causal_chain": [...],
-              "embedding": [...]
-            }
-          ]
-        }
-        On error: {"error": "<description>", "nodes": []}
-        """
-        req_dict = _parse_json(msg.data, ctx="search")
-        if req_dict is None:
-            return _json_error("Invalid JSON in request body", ctx="search")
-
-        query = req_dict.get("query")
-        log.info("API search: query=%r tags=%s top_k=%s alpha=%s time_range=%s",
-                 (query or "")[:80],
-                 "set" if req_dict.get("tags") else "none",
-                 req_dict.get("top_k", "5"),
-                 req_dict.get("alpha", "default"),
-                 "set" if req_dict.get("time_range") else "none")
-
-        if not query or not isinstance(query, str) or not query.strip():
-            return _json_error("Missing or empty required field: query", ctx="search")
-
-        tags = None
-        if req_dict.get("tags"):
-            try:
-                tags = TagFilter.from_dict(req_dict["tags"])
-            except Exception as e:
-                return _json_error(f"Invalid tags: {e}", ctx="search")
-
-        time_range = None
-        if req_dict.get("time_range"):
-            try:
-                tr = req_dict["time_range"]
-                time_range = TimeRange(
-                    start_ts=int(tr.get("start_ts", 0)),
-                    end_ts=int(tr.get("end_ts", 0)),
-                )
-            except (TypeError, ValueError) as e:
-                return _json_error(f"Invalid time_range: {e}", ctx="search")
-
-        try:
-            top_k = int(req_dict.get("top_k", 5))
-        except (TypeError, ValueError):
-            return _json_error("Invalid top_k: must be an integer", ctx="search")
-
-        try:
-            alpha = float(req_dict["alpha"]) if req_dict.get("alpha") is not None else None
-        except (TypeError, ValueError):
-            return _json_error("Invalid alpha: must be a float between 0.0 and 1.0",
-                              ctx="search")
-
-        request = SearchRequest(
-            query=query.strip(), tags=tags, top_k=max(1, min(top_k, 100)),
-            alpha=alpha, time_range=time_range,
-            require_executable=bool(req_dict.get("require_executable", False)),
-            vlm_qa=bool(req_dict.get("vlm_qa", False)),
-        )
-        resp = await _retrieve_pipe.execute(request)
-        log.info("API search: query=\"%s\" tags=%s top_k=%s alpha=%s vlm_qa=%s → %s results",
-                 request.query[:80],
-                 request.tags.to_dict() if request.tags else "{}",
-                 str(request.top_k), str(request.alpha), str(request.vlm_qa),
-                 str(len(resp.nodes)))
-        result = {"nodes": [n.to_dict() for n in resp.nodes]}
-        if resp.vlm_answer:
-            result["vlm_answer"] = resp.vlm_answer
-        return _json_ok(result)
-
     @_memory_svc.mcp("robonix/service/memory/promote")
     async def _mcp_compact(msg: Empty) -> String:
         """Promote overflowing ShortTerm memory nodes (oldest first) to LongTerm.
@@ -717,6 +635,10 @@ if _MCP_AVAILABLE:
 
         Response JSON: {"ok": true, "message": "Plan saved: \"去厨房拿可乐\" (3 steps)"}
         """
+        if _DISABLE_PLAN_MEMORY:
+            log.info("API ptdl_remember: skipped (plan memory disabled)")
+            return _json_ok({"ok": True, "skipped": True,
+                             "message": "plan memory disabled"})
         req_dict = _parse_json(msg.data, ctx="ptdl_remember")
         if req_dict is None:
             return _json_error("Invalid JSON", ctx="ptdl_remember")
@@ -878,140 +800,6 @@ if _MCP_AVAILABLE:
                  start_ts, end_ts, len(tasks))
         return _json_ok({"tasks": tasks})
 
-    @_memory_svc.mcp("robonix/service/memory/vector_search")
-    async def _mcp_vector_search(msg: String) -> String:
-        """Semantic (vector) search across scene memories and saved plans.
-
-        Runs a BGE-M3 ANN query against the Milvus ``memory_vectors`` index
-        and returns the matching Mongo docs (scene nodes lean — no images /
-        frame_ts / embedding — or plan records).  Use this for meaning-based
-        recall ("find the scene where I placed the cup"); use hybrid_search
-        for tag-filtered retrieval.
-
-        Request JSON schema:
-        {
-          "query":    "去厨房拿可乐",            // required — semantic query
-          "kind":     "all",                      // scene | plan | all (default all)
-          "top_k":    5,                          // default 5
-          "node_type": "short_term",              // optional — scene node_type filter
-          "time_range": {"start_ts": <ns>, "end_ts": <ns>}  // optional
-        }
-
-        kind "all" (default) runs two INDEPENDENT top-k — scene objects and
-        historical plans live in different semantic spaces, so they are never
-        merged into one ranking; each kind returns its own top_k results:
-
-        Response JSON (kind="all"):
-        {
-          "scene": {"count": 5, "results": [
-            {"doc_id": "7", "kind": "scene", "node_type": "short_term",
-             "timestamp": 1765432100123456789, "score": 0.83, "node": { ... }}, ...]},
-          "plan": {"count": 5, "results": [
-            {"doc_id": "a1b2...", "kind": "plan", "score": 0.71, "plan": { ... }}, ...]}
-        }
-
-        kind "scene" / "plan" return a single flat list:
-        {
-          "count": 2,
-          "results": [ ...same item shape as above... ]
-        }
-        On error: {"error": "<description>"}
-        """
-        req_dict = _parse_json(msg.data, ctx="vector_search")
-        if req_dict is None:
-            return _json_error("Invalid JSON in request body", ctx="vector_search")
-
-        query = (req_dict.get("query") or "").strip()
-        if not query:
-            return _json_error("Missing required field: query", ctx="vector_search")
-
-        kind = (req_dict.get("kind") or "all").strip().lower()
-        if kind not in ("scene", "plan", "all"):
-            return _json_error("Invalid kind: must be scene | plan | all",
-                              ctx="vector_search")
-
-        try:
-            top_k = max(1, min(int(req_dict.get("top_k", 5)), 100))
-        except (TypeError, ValueError):
-            return _json_error("Invalid top_k: must be an integer", ctx="vector_search")
-
-        node_type = (req_dict.get("node_type") or "").strip() or None
-        time_range = None
-        if req_dict.get("time_range"):
-            try:
-                tr = req_dict["time_range"]
-                time_range = (int(tr.get("start_ts", 0)), int(tr.get("end_ts", 0)))
-            except (TypeError, ValueError):
-                return _json_error("Invalid time_range", ctx="vector_search")
-
-        qvec = _bge.encode(query)
-
-        def _enrich(hits: list) -> list:
-            results: list = []
-            for h in hits:
-                item = {
-                    "doc_id": h["doc_id"],
-                    "kind": h["kind"],
-                    "node_type": h["node_type"],
-                    "timestamp": h["timestamp"],
-                    "score": round(h["score"], 4),
-                }
-                if h["kind"] == "scene" and h["doc_id"].isdigit():
-                    node = _graph.get_node(int(h["doc_id"]))
-                    if node is None and _mongo.available:
-                        node = _mongo.get_node(int(h["doc_id"]))
-                    if node is not None:
-                        item["node"] = _lean_node(node)
-                elif h["kind"] == "plan":
-                    plan = _mongo.get_plan_by_key(h["doc_id"]) if _mongo.available else None
-                    if plan is None:
-                        plan = _ptdl.get_by_query_key(h["doc_id"])
-                    if plan is not None:
-                        item["plan"] = plan
-                results.append(item)
-            return results
-
-        if kind == "all":
-            # Scene objects and historical plans are different semantic
-            # spaces; a single merged ranking would make their scores
-            # non-comparable.  Run one ANN search per kind, each truncated to
-            # its own top_k, and return the two lists separately.
-            scene_hits = _milvus.search(
-                qvec,
-                top_k=top_k,
-                kind="scene",
-                node_type=node_type,
-                time_range=time_range,
-            )
-            plan_hits = _milvus.search(
-                qvec,
-                top_k=top_k,
-                kind="plan",
-                node_type=None,
-                time_range=time_range,
-            )
-            scene_results = _enrich(scene_hits)
-            plan_results = _enrich(plan_hits)
-            log.info("API vector_search: query=%r kind=all top_k=%d → scene=%d plan=%d",
-                     query[:80], top_k, len(scene_results), len(plan_results))
-            return _json_ok({
-                "scene": {"count": len(scene_results), "results": scene_results},
-                "plan": {"count": len(plan_results), "results": plan_results},
-            })
-
-        hits = _milvus.search(
-            qvec,
-            top_k=top_k,
-            kind=kind,
-            node_type=node_type,
-            time_range=time_range,
-        )
-        results = _enrich(hits)
-
-        log.info("API vector_search: query=%r kind=%s top_k=%d → %d hits",
-                 query[:80], kind, top_k, len(results))
-        return _json_ok({"count": len(results), "results": results})
-
     @_memory_svc.mcp("robonix/service/memory/object_history")
     async def _mcp_object_history(msg: String) -> String:
         """Read one object's cross-time history or diff (design §2 ObjectTimeline).
@@ -1092,7 +880,11 @@ if _MCP_AVAILABLE:
 
     @_memory_svc.mcp("robonix/service/memory/mem_search")
     async def _mcp_mem_search(msg: String) -> String:
-        """Unified multi-route recall tool (design §6).
+        """Search long-term memory for objects and past observations. Use this
+        FIRST for find-object questions ("where is my ...", color / position /
+        attribute) and for before/after comparisons ("did the globe move/rotate",
+        "has it changed"). It recalls matching observations and, with vlm_qa on,
+        has a VLM judge the recalled images. Prefer it over scene exploration.
 
         Runs several retrieval routes over a pre-filtered candidate set —
         vector (Milvus), keyword (BM25), tag (Jaccard), causal (parent/child
@@ -1111,21 +903,33 @@ if _MCP_AVAILABLE:
           "time":    {"relative_time": "today"} | {"start_ts": <ns>, "end_ts": <ns>},
           "gap":     0.05,                     // optional — similarity gap for
                                                // "not much different" selection
-          "vlm_qa":  false                     // optional — multi-image VLM answer
+          "vlm_qa":  true                      // default ON — multi-image VLM answer
         }
 
-        Response: {"results": [ {doc_id, kind, score, similarity, ambiguous,
-                                 route_scores, timestamp, node | plan} ],
-                   "gap": 0.05, "vlm_answer": "..."}
+        Response (compact plain text, one line per hit, then the VLM verdict):
+        score 0.04918 time 2026-11-18 17:26:11 summary 地球仪
+        score 0.048387 time 2026-11-18 17:26:16 summary 地球仪
+        VLM The robot detected two globes (地球仪) in the scene. ...
 
-        ``similarity`` is the raw vector-route cosine (or null); ``ambiguous``
-        marks the results within ``gap`` of the best similarity.  With
-        ``vlm_qa``, those ambiguous results — not a fixed top-3 — are sent to
-        the VLM together.
+        ``time`` is the node timestamp rendered as local wall-clock time;
+        ``summary`` is ``summary_zh`` (falling back to ``summary``, or the
+        plan ``query``).  The structured ``doc_id``/``kind``/``similarity``/
+        ``route_scores``/``ambiguous`` fields and the heavy payloads are
+        dropped so the whole reply stays a few hundred characters — Pilot's
+        tool-result compaction truncates long JSON and used to cut the
+        trailing ``vlm_answer``.  With ``vlm_qa`` (default ON), the ambiguous
+        results — not a fixed top-3 — are sent to the VLM together.
         """
         req_dict = _parse_json(msg.data, ctx="mem_search")
         if req_dict is None:
-            return _json_error("Invalid JSON", ctx="mem_search")
+            # The planner sometimes sends the query as a bare string rather than
+            # a JSON object (e.g. `{"data": "红色的背包 backpack 位置"}`).  Treat
+            # that raw text as the query literal so the recall still runs.
+            raw = (msg.data or "").strip()
+            if raw and not raw.startswith(("{", "[")):
+                req_dict = {"query": raw}
+            else:
+                return _json_error("Invalid JSON", ctx="mem_search")
 
         query = (req_dict.get("query") or "").strip()
         if not query:
@@ -1201,14 +1005,23 @@ if _MCP_AVAILABLE:
             log.warning("API mem_search failed: %s: %s", type(e).__name__, e)
             return _json_error(f"Search failed: {e}", ctx="mem_search")
 
-        # optional multi-image VLM answer over the ambiguous ("not much
-        # different") hits; fall back to top-3 when none are ambiguous.
-        if req_dict.get("vlm_qa"):
+        # multi-image VLM answer over the ambiguous ("not much different")
+        # hits; fall back to the top few when none are ambiguous.  Defaults to
+        # ON — callers opt out by passing vlm_qa=false explicitly.
+        if req_dict.get("vlm_qa", True):
             image_paths: list = []
             contexts: list = []
-            selected = [r for r in result["results"] if r.get("ambiguous")]
+            # vlm_qa only applies to results that carry an image (memory/scene
+            # nodes).  Plan records have a hash doc_id and no image, and a
+            # near-verbatim plan query can rank above the objects we actually
+            # want to show the VLM — so drop them before the ambiguity window,
+            # otherwise a lone high-sim plan crowds out the bags/door.
+            image_results = [r for r in result["results"]
+                             if str(r.get("doc_id", "")).isdigit()]
+            selected = [r for r in image_results if r.get("ambiguous")]
             if not selected:
-                selected = result["results"][:3]
+                from .core.observe import VLM_QA_MAX_IMAGES
+                selected = image_results[:VLM_QA_MAX_IMAGES]
             for r in selected:
                 doc = r.get("doc_id", "")
                 if not doc.isdigit():
@@ -1217,7 +1030,15 @@ if _MCP_AVAILABLE:
                 if node is None:
                     continue
                 image_paths.extend(node.image_refs or [])
-                contexts.append(node.summary or "")
+                ctx = node.summary or ""
+                # Fold in object positions so "where is X" is answerable from
+                # memory context too, not only from the camera frame.
+                if node.spatial_data and node.spatial_data.objects:
+                    objs = ", ".join(
+                        f"{o.label}@{o.x:.1f},{o.y:.1f},{o.z:.1f}"
+                        for o in node.spatial_data.objects)
+                    ctx = f"{ctx} [{objs}]" if ctx else objs
+                contexts.append(ctx)
             if image_paths or contexts:
                 try:
                     from .core.observe import vlm_answer_question
@@ -1232,7 +1053,7 @@ if _MCP_AVAILABLE:
 
         log.info("API mem_search: query=%r domain=%s top_k=%d → %d results",
                  query[:80], domain, top_k, len(result["results"]))
-        return _json_ok(result)
+        return String(data=_compact_mem_search_text(result))
 
     @_memory_svc.on_init
     def _on_init(cfg):
@@ -1258,10 +1079,23 @@ if _MCP_AVAILABLE:
             vec_triples = [(n.node_id, n.embedding, n.summary) for n in nodes]
             _vectors.rebuild(vec_triples)
 
-            # Rebuild the Milvus vector index from Mongo/JSON (re-embedding
-            # scene nodes + plans) so a fresh/empty Milvus catches up.
-            n_scene = _graph.rebuild_milvus()
-            n_plan = _ptdl.rebuild_milvus()
+            # MilvusLite is persistent; re-embedding every node on each restart
+            # costs translate+embed per node (minutes for a flooded scene) and
+            # appends duplicate rows.  Only rebuild from cached embeddings
+            # (fast path); with none cached, skip rather than burn minutes.
+            n_scene = n_plan = 0
+            have_emb = any(n.embedding for n in nodes)
+            if _milvus.count() == 0 and have_emb:
+                n_scene = _graph.rebuild_milvus()
+                n_plan = _ptdl.rebuild_milvus()
+                log.info("on_init: milvus empty — rebuilt %d scene + %d plan from cached embeddings",
+                         n_scene, n_plan)
+            elif _milvus.count() == 0:
+                log.info("on_init: milvus empty and no cached embeddings — skipping re-embed "
+                         "(vector route disabled until nodes are re-embedded)")
+            else:
+                log.info("on_init: milvus already populated (%d rows), skipping re-embed",
+                         _milvus.count())
             _indices_initialized = True
             log.info("on_init: indices rebuilt for %d nodes; milvus=%d scene + %d plan",
                      len(nodes), n_scene, n_plan)
@@ -1285,6 +1119,11 @@ def main() -> int:
              _graph.count(),
              _vectors._config.model_name if _ENABLE_EMBEDDING else "disabled",
              _ENABLE_EMBEDDING)
+    # Standalone start (rbnx boot drives on_init via CMD_INIT; running this
+    # process directly does not), so rebuild the in-memory indices here.  The
+    # rebuild is idempotent and cheap (tag/keyword/timeline only; Milvus is
+    # skipped when there are no cached embeddings).
+    _on_init(None)
     # ── Scene Hook HTTP endpoint (raw, no MCP session needed) ─────
     _start_scene_hook_server()
 

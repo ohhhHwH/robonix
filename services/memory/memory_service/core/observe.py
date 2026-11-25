@@ -121,6 +121,11 @@ async def _vlm_describe(
 
 # ── VLM QA over stored images + memory context ─────────────────────────────
 
+# Max images sent together to the VLM for a question.  Kept at 4 so a query
+# about the scene's bags can ship every candidate's frame in one call and let
+# the VLM tell type/colour apart, instead of capping at 3 and dropping one.
+VLM_QA_MAX_IMAGES = 4
+
 _VLM_QA_PROMPT = (
     "You are answering questions about scenes an embodied robot observed "
     "during its patrol. Below are:\n"
@@ -162,7 +167,7 @@ async def vlm_answer_question(
     content_parts: List[Dict[str, Any]] = []
     root = Path(image_root) if image_root else Path(_DEFAULT_IMAGE_ROOT).parent.parent
 
-    for rel_path in image_paths[:3]:  # cap at 3 images to stay within context
+    for rel_path in image_paths[:VLM_QA_MAX_IMAGES]:
         img_bytes: Optional[bytes] = None
         if image_store is not None and rel_path.startswith("mongo:"):
             img_bytes = image_store.read_bytes_by_ref(rel_path)

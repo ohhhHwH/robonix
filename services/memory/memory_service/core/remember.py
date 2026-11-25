@@ -154,7 +154,9 @@ def _generate_summary(log_record: LogRecord,
                        kv: Optional[dict] = None) -> str:
     """Template-based summary generation. Phase2: upgrade to LLM.
 
-    Format: "[{action}] {success/failure} in {scene}: {key objects}"
+    Format: "{label} in {area}" — or just "{label}" when the area is unknown.
+    Dropping the action/outcome template keeps the object label dominant so
+    embeddings and keyword search can actually distinguish objects.
 
     For plan-type memories, the summary is derived from ``kv.plan_query``
     and ``kv.plan_description`` so it reads as a reusable reference plan.
@@ -175,19 +177,6 @@ def _generate_summary(log_record: LogRecord,
 
     msg_lower = log_record.msg.lower()
 
-    # Determine action
-    action = "did something"
-    for act, keywords in _ACTION_KEYWORDS.items():
-        for kw in keywords:
-            if kw in msg_lower:
-                action = act
-                break
-        if action != "did something":
-            break
-
-    # Determine outcome
-    outcome = "successfully" if log_record.level.lower() not in ("error", "warn") else "failed to"
-
     # Determine scene — keyword match first, then fall back to region from
     # annotations (kv.region is set by scene's ObjectWatchdog via point_in_polygon
     # lookup against SCENE_ANNOTATIONS_DIR/<map_id>.json room polygons).
@@ -204,16 +193,19 @@ def _generate_summary(log_record: LogRecord,
         if region:
             scene = str(region)
 
-    # Objects
+    # Objects — the summary is just the object label(s); the fixed
+    # action/outcome/area template is what diluted embeddings before, so it
+    # is gone. Area is only appended when actually known (not "unknown area").
     obj_names: List[str] = []
     if spatial:
         obj_names = [o.label for o in spatial.objects if o.label]
     obj_str = ", ".join(obj_names) if obj_names else ""
 
-    if obj_str:
-        return f"{outcome} {action} {obj_str} in {scene}"
-    else:
-        return f"{outcome} {action} in {scene}"
+    if not obj_str:
+        return scene
+    if scene == "unknown area":
+        return obj_str
+    return f"{obj_str} in {scene}"
 
 
 def _kv_json_load(raw, default):
@@ -245,7 +237,8 @@ class RememberPipeline:
     def __init__(self, graph_store: GraphStore, tag_index: TagIndex,
                  vector_store: VectorStore,
                  image_store: "ImageStore | None" = None,
-                 object_timeline=None):
+                 object_timeline=None,
+                 translator=None):
         self._graph = graph_store
         self._tags = tag_index
         self._vectors = vector_store
@@ -253,6 +246,8 @@ class RememberPipeline:
         # Optional cross-time object index (design §2) — recording is a no-op
         # when absent so standalone/test constructions stay unchanged.
         self._object_timeline = object_timeline
+        # Optional EN→ZH translator for summary_zh; absent in tests/standalone.
+        self._translator = translator
 
     async def execute(self, request: RememberRequest) -> RememberResponse:
         """Execute the remember pipeline.
@@ -348,8 +343,9 @@ class RememberPipeline:
         node = MemoryNode(
             node_id=0,  # GraphStore will assign
             summary=summary,
-            summary_zh=summary,  # P0: bilingual backfill from single summary
-            summary_en=summary,  # P0: bilingual backfill from single summary
+            summary_zh=(self._translator.translate(summary)
+                        if self._translator is not None else summary),
+            summary_en=summary,
             raw_log=log_record,
             timestamp=log_record.ts or now,
             spatial_data=spatial,

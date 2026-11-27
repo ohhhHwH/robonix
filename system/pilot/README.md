@@ -262,3 +262,20 @@ RTDL supports `if` (`condition`, `then`, optional `else`), `repeat` (`count`, `b
 Variables are isolated per plan; loops update the same binding each iteration. Bound calls wait for verification even under overlap mode, and loop iterations wait for all descendant verification. Parallel siblings must be independent; their results may be consumed after the join. Repeat counts are 0–10000 and while requires a 1–10000 iteration limit. A while condition still true at the limit fails. See [RTDL Planning Flow](#rtdl-planning-flow) for the response format and examples.
 During streamed generation, Pilot submits completed ordinary nodes as soon as they are safe to dispatch. It submits an `if`, `repeat`, or `while` subtree after its full JSON object closes; Executor can then evaluate its condition or repeat its body without relying on later model output.
 The `[pilot/rtdl]` plan tree logs include repeat counts, while limits, condition expressions and do binding names. Expressions and binding names use bounded previews. `[pilot/forest]` logs every Executor node-state event at info level and summarizes the completed plan. Compare the planned fields and forest events with Executor's `[executor/rtdl]` records to check what actually ran.
+
+## Exact-query history replay
+
+With `ROBONIX_MEMORY_REPLAY_ENABLED` enabled (the default), an exact query hit
+reconstructs every stored RTDL tree and dispatches it without calling the VLM.
+Trees run in their original numeric `plan_id` order rather than storage order,
+because overlapping trees are persisted when they finish. Historical
+failed/canceled trees are also replayed: they may have produced state needed by
+later recovery trees. A repeated failure from such a tree is allowed to
+continue. A historically successful navigation receives one bounded retry when
+planning, control, or result verification fails; any other new failure stops
+dependent work and reports the Pilot session as failed.
+
+For asynchronous calls, Pilot records the new `run_id` retained in Executor's
+terminal result and binds it into later matching status/cancel calls, replacing
+any stale id saved by an earlier process. Set
+`ROBONIX_MEMORY_REPLAY_ENABLED=0` to force normal VLM planning.

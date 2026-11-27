@@ -37,15 +37,44 @@ _DEFAULT_OPEN_VOCAB = [
     "phone", "tablet",
     "box", "cardboard box", "tray", "basket", "trash bin",
     "tool", "screwdriver", "wrench", "tape",
-    "plant", "potted plant", "lamp", "clock", "picture frame",
+    "plant", "potted plant", "lamp", "clock",
     "snack", "fruit", "apple", "banana",
     "door", "doorway", "fire extinguisher", "person",
 ]
 
 _BG_CLASSES = frozenset({"floor", "wall", "ceiling", "carpet"})
 
-# Classes we never want to insert (unstable / outdoor / not useful for indoor robot).
-_IGNORED_CLASSES = frozenset({"person"})
+# Classes we never want to insert (unstable or not useful for indoor robots).
+# Labels are canonicalized before this check so environment overrides such as
+# ``picture frame`` cannot re-enable the filtered ``picture_frame`` noise class.
+_IGNORED_CLASSES = frozenset({"person", "picture_frame"})
+
+_FLOOR_NOISE_CLASSES = frozenset({
+    "table", "desk", "couch", "sofa", "shelf", "bookshelf", "cabinet",
+    "drawer", "monitor", "monitor_stand", "computer_tower",
+})
+
+
+def _is_floor_noise(cls_name: str, points) -> bool:
+    """Return whether a 3D detection is dominated by floor points.
+
+    Sparse or malformed clouds are left to the existing point-count filter.
+    Any class wholly on the floor is noise; furniture is also rejected when
+    its mean height is below 10 cm, even if a few leaked wall points make its
+    maximum height look plausible.
+    """
+    pts = np.asarray(points)
+    if pts.ndim != 2 or pts.shape[0] < 4 or pts.shape[1] < 3:
+        return False
+    z = pts[:, 2]
+    z = z[np.isfinite(z)]
+    if z.shape[0] < 4:
+        return False
+    if float(np.percentile(z, 90)) < 0.05:
+        return True
+    return _canon_class(cls_name) in _FLOOR_NOISE_CLASSES and (
+        float(z.max()) < 0.30 or float(z.mean()) < 0.10
+    )
 
 
 def _resolved_classes() -> list[str]:
@@ -930,7 +959,8 @@ class ConceptGraphsDetector:
 
         # Filter ignored classes BEFORE running SAM (saves work).
         keep = np.array([
-            str(names.get(int(cidx), f"class_{cidx}")).lower() not in _IGNORED_CLASSES
+            _canon_class(str(names.get(int(cidx), f"class_{cidx}")))
+            not in _IGNORED_CLASSES
             for cidx in cls_idx
         ], dtype=bool)
         if not keep.any():
@@ -1062,29 +1092,9 @@ class ConceptGraphsDetector:
             # footprint or there's a thin object on the floor the depth-
             # backprojected pcd ends up almost entirely below z=0.10 m.
             try:
-                pts_chk = np.asarray(entry["pcd"].points)
-                if pts_chk.shape[0] >= 4:
-                    floor_z = float(self.cfg["floor_z_m"])
-                    z_max = float(pts_chk[:, 2].max()) - floor_z
-                    z_p90 = float(np.percentile(pts_chk[:, 2], 90)) - floor_z
-                    # Class-specific minimum height: a desk top sits ≥ 0.55 m
-                    # above the floor, a chair seat ≥ 0.30 m, a cup on a table
-                    # ≥ 0.50 m.
-                    floor_classes = {
-                        "table", "desk", "couch", "sofa", "shelf",
-                        "bookshelf", "cabinet", "drawer", "monitor",
-                        "monitor stand", "computer tower",
-                    }
-                    if cls_name in floor_classes and z_max < 0.30:
-                        log.debug(
-                            "[scene-cg] drop %s det at z_max=%.2f (floor noise)",
-                            cls_name, z_max,
-                        )
-                        continue
-                    if z_p90 < 0.05:
-                        # Anything whose 90th percentile is on the
-                        # floor cell, drop regardless of class.
-                        continue
+                if _is_floor_noise(cls_name, entry["pcd"].points):
+                    log.debug("[scene-cg] drop %s det (floor noise)", cls_name)
+                    continue
             except Exception:
                 pass
             d = {
@@ -1237,7 +1247,7 @@ class ConceptGraphsDetector:
             self._seen = (rgb, dict(self._tick_boxes),
                           (float(trans_pose[0, 3]), float(trans_pose[1, 3])), time.time())
         self._update_visible_absence(depth=depth, K=K, trans_pose=trans_pose)
-        self._finish_tick(observed=True)
+        self._finish_tick(observed=True, rgb_bgr=rgb, cam_to_map=trans_pose)
 
     def _update_visible_absence(self, *, depth, K, trans_pose) -> None:
         """Remove map objects whose old location is verifiably empty."""
@@ -1342,12 +1352,13 @@ class ConceptGraphsDetector:
         return out
 
     # ── Periodic cleanup ─────────────────────────────────────────────
-    def _finish_tick(self, *, observed: bool = False) -> None:
+    def _finish_tick(self, *, observed: bool = False,
+                     rgb_bgr=None, cam_to_map=None) -> None:
         self._tick_idx += 1
         had_objects = bool(self._map_objects)
         cleaned = self._maybe_periodic_cleanup()
         if observed or cleaned:
-            self._project_to_registry()
+            self._project_to_registry(rgb_bgr=rgb_bgr, cam_to_map=cam_to_map)
         if had_objects:
             export_from_env(self._map_objects, self._clip_model_name, self._clip_pretrained)
 
@@ -1872,9 +1883,22 @@ class ConceptGraphsDetector:
                 S[i, j] = w_geo * geo + w_feat * feat
         return S
 
-    def _project_to_registry(self) -> None:
-        """Replace registry's perception-source objects with a snapshot of the
-        current MapObjectList."""
+    # ── Project MapObjectList → ObjectRegistry ──────────────────────
+    def _project_to_registry(self, *, rgb_bgr=None, cam_to_map=None) -> None:
+        """Replace registry's perception-source objects with a snapshot
+        of the current MapObjectList. Robot self-record is preserved.
+
+        ``rgb_bgr`` / ``cam_to_map`` are the detection-time frame and
+        camera→map transform for the tick that produced these objects.
+        They are stamped onto *newly-inserted* records only, so the
+        ObjectWatchdog can annotate each object against the frame it was
+        actually first seen from instead of a later re-capture. None
+        (e.g. the periodic-cleanup path, which has no fresh frame) leaves
+        any existing stamp untouched and inserts no stamp.
+
+        Runs from the worker thread; the registry uses an asyncio.Lock,
+        so we schedule the actual mutation back onto the asyncio loop
+        via run_coroutine_threadsafe."""
         if self._map_objects is None or self._asyncio_loop is None:
             return
         # Cache that maps each MapObjectList entry's stable uuid → registry
@@ -1932,6 +1956,9 @@ class ConceptGraphsDetector:
                     "size_z": float(max(0.05, obb_extent[2])),
                     "confidence": max(0.0, min(1.0, conf)),
                     "xy": pts[:, :2],
+                    # Detection-time annotation source (see method doc).
+                    "detect_frame": rgb_bgr,
+                    "detect_cam_to_map": cam_to_map,
                 })
             except Exception:  # noqa: BLE001
                 continue
@@ -2069,6 +2096,12 @@ class ConceptGraphsDetector:
                         obj.attributes["observation_lifecycle"] = "visibility"
                         self._uuid_to_oid[u] = obj.object_id
                     adopted_oids.add(obj.object_id)
+                    # Stamp the detection-time frame + camera pose so the
+                    # ObjectWatchdog annotates this object against the view
+                    # it was first seen from (see _project_to_registry).
+                    if s.get("detect_frame") is not None:
+                        obj.detect_frame = s["detect_frame"]
+                        obj.detect_cam_to_map = s["detect_cam_to_map"]
 
             # Evict registry records whose source uuid is gone. A record that
             # absorbed a duplicate also answers to the duplicate's uuid.

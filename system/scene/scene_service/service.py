@@ -33,6 +33,7 @@ from .annotations import AnnotationStore
 from .ingest.capabilities import PERCEPTION_KEYS, perception_config, plan_perception, provider_for_kind
 from .map_binding import MapBinding, choose_map_binding, read_latched_lifecycle
 from .object_watchdog import ObjectWatchdog
+from .pose_grid_recorder import PoseGridRecorder
 from .map_meta import MapMetaStore
 from .robot_geometry import RobotGeometryState, reconcile_robot_geometry
 from .ingest.perception_concept_graphs import ConceptGraphsDetector
@@ -1635,7 +1636,7 @@ async def _run_active(config: dict) -> None:
     )
     if not restore_on_start:
         try:
-            for leftover in Path(anno_dir).expanduser().glob(".live*.json"):
+            for leftover in Path(anno_dir).expanduser().glob(".live-*.json"):
                 leftover.unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001
             log.warning(
@@ -1710,13 +1711,36 @@ async def _run_active(config: dict) -> None:
     bg_tasks = [
         geometry_task,
         asyncio.create_task(_stale_tick(registry), name="scene-stale-tick"),
-        # One image per new object to memgraph (SCENE_OBJECT_WATCHDOG=0: off).
-        *([asyncio.create_task(
+        # Object-level watchdog: polls the registry for NEW objects and
+        # saves one image per object to memgraph.  Default off; set
+        # SCENE_OBJECT_WATCHDOG=1 to enable.
+        *((log.info(
+            "object_watchdog: enabled (SCENE_OBJECT_WATCHDOG=%s)",
+            os.environ.get("SCENE_OBJECT_WATCHDOG", "1"),
+        ) or [asyncio.create_task(
             ObjectWatchdog(
                 registry=registry, hub=hub,
             ).run(),
             name="object-watchdog",
-        )] if os.environ.get("SCENE_OBJECT_WATCHDOG", "1") in ("1", "true", "yes") else []),
+        )]) if os.environ.get("SCENE_OBJECT_WATCHDOG", "1") in ("1", "true", "yes")
+        else (log.info(
+            "object_watchdog: disabled (SCENE_OBJECT_WATCHDOG=%s)",
+            os.environ.get("SCENE_OBJECT_WATCHDOG", "1"),
+        ) or [])),
+        # Pose-grid recorder: captures an image whenever the robot crosses a
+        # grid cell (POSE_GRID_SIZE_M) or rotates past a heading bucket
+        # (POSE_GRID_ANGLE_DEG), keyed by grid cell → one memory node per cell.
+        *((log.info(
+            "pose_grid: enabled (SCENE_POSE_GRID=%s)",
+            os.environ.get("SCENE_POSE_GRID", "1"),
+        ) or [asyncio.create_task(
+            PoseGridRecorder(hub=hub).run(),
+            name="pose-grid-recorder",
+        )]) if os.environ.get("SCENE_POSE_GRID", "1") in ("1", "true", "yes")
+        else (log.info(
+            "pose_grid: disabled (SCENE_POSE_GRID=%s)",
+            os.environ.get("SCENE_POSE_GRID", "1"),
+        ) or [])),
         asyncio.create_task(
             _lifecycle_watch(
                 hub,

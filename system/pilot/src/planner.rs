@@ -342,12 +342,21 @@ struct TreeMeta {
     steps: Vec<TreeStep>,
     /// Declared repeat limits, keyed by op id, for interpreting terminal states.
     repeat_counts: HashMap<String, u32>,
+    /// Serialized full RTDL Plan AST, exactly as handed to Executor. Prost's
+    /// `Plan`/`RtdlNode` do not derive `serde`, so this is produced by
+    /// `plan_to_json`. Absent for recovery / meta-op trees (which never reach
+    /// Executor).
+    plan_json: Option<String>,
+    /// Serialized raw LLM RTDL JSON (the model's structured plan output before
+    /// expansion). Absent on recovery paths where the model produced nothing.
+    raw_rtdl: Option<String>,
 }
 
-struct TreeStep {
-    op_id: String,
-    description: String,
-    capability: String,
+#[derive(Clone, Debug)]
+pub(crate) struct TreeStep {
+    pub op_id: String,
+    pub description: String,
+    pub capability: String,
 }
 
 /// Events fed from per-tree driver tasks back to the supervisor loop. One
@@ -428,10 +437,77 @@ impl SessionForest {
     }
 }
 
+/// What the supervisor needs to persist finished trees to the memory service
+/// and to replay them next turn. Bundled so `handle_interrupt` gains one
+/// parameter instead of three; `Default` (used by tests) stores nothing and
+/// never saves.
+#[derive(Default)]
+struct PlanMemory {
+    /// Fire-and-forget `Execute` client for `ptdl_remember` saves; `None` in
+    /// tests and anywhere a live client is unavailable.
+    executor_graph: Option<RobonixSystemExecutorExecuteClient<Channel>>,
+    /// Discovered `robonix/service/memory/ptdl_remember` target, or `None`
+    /// when the provider is absent (memory is never load-bearing).
+    remember_target: Option<(String, String)>,
+    /// The raw user query for this turn, stored verbatim so a later
+    /// `try_replay` exact match can dispatch the same trees.
+    user_query: String,
+}
+
+impl PlanMemory {
+    /// Persist one finished tree to `ptdl_store.json` via `ptdl_remember`.
+    /// Successful trees are saved immediately so a crash mid-turn cannot lose
+    /// them; failed/canceled trees are saved too so a historically failed step
+    /// still replays through with its run ids. Fire-and-forget: memory is never
+    /// load-bearing.
+    fn save_completed_tree(
+        &self,
+        tree: &TreeMeta,
+        plan_id: &str,
+        any_failed: bool,
+        canceled: bool,
+    ) {
+        let Some((graph, target)) = self
+            .executor_graph
+            .as_ref()
+            .zip(self.remember_target.as_ref())
+        else {
+            return;
+        };
+        if self.user_query.is_empty() || tree.steps.is_empty() {
+            return;
+        }
+        let description = if tree.description.is_empty() {
+            format!("plan_id={plan_id}")
+        } else if any_failed || canceled {
+            format!(
+                "{} (FAILED{})",
+                tree.description,
+                if canceled { ",canceled" } else { "" }
+            )
+        } else {
+            tree.description.clone()
+        };
+        memory::save_plan(
+            graph.clone(),
+            target.clone(),
+            self.user_query.clone(),
+            description,
+            tree.steps.clone(),
+            tree.plan_json.clone(),
+            tree.raw_rtdl.clone(),
+            1,
+            if canceled { 1 } else { 0 },
+            Some(plan_id.to_string()),
+        );
+    }
+}
+
 /// Handle one tree interrupt: a leaf's final result goes into
 /// history, a finished tree leaves the forest and its batch goes to the
 /// client, the tree's task records how it ended, and node states are
 /// forwarded for the live view. Returns whether a planning round is now due.
+#[allow(clippy::too_many_arguments)]
 async fn handle_interrupt(
     event: TreeInterrupt,
     forest: &mut SessionForest,
@@ -440,6 +516,7 @@ async fn handle_interrupt(
     round: u32,
     session_id: &str,
     tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
+    memory: &mut PlanMemory,
 ) -> bool {
     match event {
         TreeInterrupt::NodeState {
@@ -510,6 +587,12 @@ async fn handle_interrupt(
             replan,
             canceled,
         } => {
+            // Persist the tree before it leaves the forest: `save_plan` reads
+            // the stored `TreeMeta` (steps, plan AST, raw RTDL) and the tree is
+            // gone after `remove` below.
+            if let Some(tree) = forest.trees.get(&plan_id) {
+                memory.save_completed_tree(tree, &plan_id, any_failed, canceled);
+            }
             forest.trees.remove(&plan_id);
             let requested_cancellation = forest.kill_pending.remove(&plan_id);
             if requested_cancellation {
@@ -850,6 +933,439 @@ fn plan_steps(plan: &Plan) -> Vec<TreeStep> {
             })
         })
         .collect()
+}
+
+/// Serialize a `Plan` into the JSON shape `memory::json_to_plan` reads back
+/// for exact-query replay. `Plan`/`RtdlNode` are prost-generated and do not
+/// derive `serde`, so this hand-builds the stable subset the memory service
+/// stores under `rtdl_plan`.
+fn plan_to_json(plan: &Plan) -> String {
+    let nodes: Vec<serde_json::Value> = plan
+        .nodes
+        .iter()
+        .map(|node| {
+            let kind = match node.node_kind {
+                RTDL_SEQUENCE => "sequence",
+                RTDL_PARALLEL => "parallel",
+                RTDL_DO => "do",
+                _ => "unknown",
+            };
+            let call = node.call.as_ref().map(|c| {
+                let args = serde_json::from_str::<serde_json::Value>(&c.args_json)
+                    .unwrap_or_else(|_| serde_json::Value::String(c.args_json.clone()));
+                serde_json::json!({
+                    "call_id": c.call_id,
+                    "provider_id": c.provider_id,
+                    "contract_id": c.contract_id,
+                    "args": args,
+                })
+            });
+            serde_json::json!({
+                "node_kind": kind,
+                "op_id": node.op_id,
+                "description": node.description,
+                "children": node.children,
+                "call": call,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "plan_id": plan.plan_id,
+        "session_id": plan.session_id,
+        "round": plan.round,
+        "root_index": plan.root_index,
+        "nodes": nodes,
+    })
+    .to_string()
+}
+
+/// Return the start contract paired with a status/cancel contract.
+fn async_start_contract(contract_id: &str) -> Option<&str> {
+    contract_id
+        .strip_suffix("/status")
+        .or_else(|| contract_id.strip_suffix("/cancel"))
+}
+
+/// Bind status/cancel `run_id` to the matching start result from this replay.
+/// Historical ids are stale across processes and are replaced when necessary.
+fn bind_replay_run_ids(plan: &mut Plan, run_ids: &HashMap<(String, String), String>) -> usize {
+    let mut bound = 0;
+    for node in &mut plan.nodes {
+        let Some(call) = node.call.as_mut() else {
+            continue;
+        };
+        let Some(start_contract) = async_start_contract(&call.contract_id) else {
+            continue;
+        };
+        let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&call.args_json) else {
+            continue;
+        };
+        let Some(object) = args.as_object_mut() else {
+            continue;
+        };
+        let key = (call.provider_id.clone(), start_contract.to_string());
+        let Some(run_id) = run_ids.get(&key) else {
+            continue;
+        };
+        if object.get("run_id").and_then(|value| value.as_str()) == Some(run_id) {
+            continue;
+        }
+        object.insert(
+            "run_id".to_string(),
+            serde_json::Value::String(run_id.clone()),
+        );
+        call.args_json = args.to_string();
+        bound += 1;
+    }
+    bound
+}
+
+/// Capture newly-created async run ids from terminal start results. Executor
+/// retains the id in both successful and failed terminal outputs so timeout is
+/// still usable by the later historical status/cancel trees.
+fn record_replay_run_ids(
+    results: &[RtdlNodeState],
+    run_ids: &mut HashMap<(String, String), String>,
+) {
+    for result in results
+        .iter()
+        .filter_map(|state| state.leaf_result.as_ref())
+    {
+        if async_start_contract(&result.contract_id).is_some() {
+            continue;
+        }
+        let Ok(output) = serde_json::from_str::<serde_json::Value>(&result.output) else {
+            continue;
+        };
+        let Some(run_id) = output.get("run_id").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if !run_id.is_empty() {
+            run_ids.insert(
+                (result.provider_id.clone(), result.contract_id.clone()),
+                run_id.to_string(),
+            );
+        }
+    }
+}
+
+/// A historically successful navigation can fail transiently in planning,
+/// control, or result verification. Retry that RTDL tree once; failures in any
+/// other capability still stop dependent replay work.
+fn replay_navigation_failure_is_retryable(results: &[RtdlNodeState]) -> bool {
+    let failed: Vec<&CapabilityCallResult> = results
+        .iter()
+        .filter_map(|state| state.leaf_result.as_ref())
+        .filter(|result| !result.success)
+        .collect();
+    !failed.is_empty()
+        && failed
+            .iter()
+            .all(|result| result.contract_id == "robonix/service/navigation/navigate")
+}
+
+/// Event from one replay driver back to `run_replay_turn`. Replay is
+/// sequential and self-contained, so it keeps its own channel instead of the
+/// session forest's `TreeInterrupt` channel.
+enum ReplayEvent {
+    /// A node changed state, forwarded for live visualisation.
+    NodeState {
+        plan_id: String,
+        node_state: Box<RtdlNodeState>,
+    },
+    /// The replayed tree finished (or its Execute stream ended/errored).
+    Done {
+        plan_id: String,
+        results: Vec<RtdlNodeState>,
+        any_failed: bool,
+        canceled: bool,
+    },
+}
+
+/// Drive one replayed plan's non-streaming `Execute` RPC to completion. Replay
+/// re-dispatches a full saved tree, so it needs the plain `Execute` client, not
+/// the streaming `ExecuteStream` client that `drive_plan` uses for interactive
+/// generation.
+async fn drive_replay_plan(
+    plan: Plan,
+    mut client: RobonixSystemExecutorExecuteClient<Channel>,
+    events_tx: mpsc::Sender<ReplayEvent>,
+) {
+    let plan_id = plan.plan_id.clone();
+    let mut stream = match client.execute(Request::new(plan)).await {
+        Ok(resp) => resp.into_inner(),
+        Err(e) => {
+            warn!("[pilot/replay] plan_id={plan_id} Execute RPC failed: {e}");
+            let _ = events_tx
+                .send(ReplayEvent::Done {
+                    plan_id,
+                    results: Vec::new(),
+                    any_failed: true,
+                    canceled: false,
+                })
+                .await;
+            return;
+        }
+    };
+
+    let mut results: Vec<RtdlNodeState> = Vec::new();
+    let mut any_failed = false;
+    let mut canceled = false;
+    loop {
+        match stream.message().await {
+            Ok(Some(event)) => {
+                if event.event_kind == RtdlEventEnum::NodeState as u32
+                    && let Some(ns) = event.node_state
+                {
+                    let _ = events_tx
+                        .send(ReplayEvent::NodeState {
+                            plan_id: plan_id.clone(),
+                            node_state: Box::new(ns.clone()),
+                        })
+                        .await;
+                    if is_terminal_executor_state(ns.state) {
+                        if ns.state == RtdlNodeStateEnum::Canceled as u32 {
+                            canceled = true;
+                        } else if ns.state != RtdlNodeStateEnum::Succeeded as u32 {
+                            any_failed = true;
+                        }
+                        upsert_terminal_result(&mut results, ns);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                warn!("[pilot/replay] plan_id={plan_id} stream recv error: {e}");
+                any_failed = true;
+                break;
+            }
+        }
+    }
+
+    let _ = events_tx
+        .send(ReplayEvent::Done {
+            plan_id,
+            results,
+            any_failed,
+            canceled,
+        })
+        .await;
+}
+
+/// Cancel one Executor plan and wait for its bounded cancellation response.
+/// This prevents a dropped Pilot stream from leaving physical work running.
+async fn cancel_executor_plan(executor: &mut ExecutorConn, target: &str) {
+    let cancel = executor
+        .control
+        .control_plan(Request::new(ControlPlanRequest {
+            action: "cancel".to_string(),
+            plan_id: target.to_string(),
+            wait_ms: 5_000,
+        }));
+    match tokio::time::timeout(std::time::Duration::from_secs(7), cancel).await {
+        Ok(Ok(response)) => {
+            let response = response.into_inner();
+            if response.success {
+                info!("[pilot] canceled executor plan {target} on replay abort");
+            } else {
+                warn!(
+                    "[pilot] cancel executor plan {target} rejected: {}",
+                    response.error
+                );
+            }
+        }
+        Ok(Err(error)) => warn!("[pilot] cancel executor plan {target} failed: {error}"),
+        Err(_) => warn!("[pilot] cancel executor plan {target} timed out"),
+    }
+}
+
+/// Dispatch all stored RTDL trees in original plan-id order without invoking
+/// the VLM. A tree that also failed historically is allowed to finish and feed
+/// its new run id into later recovery/status trees. A historically successful
+/// navigation gets one bounded retry for a transient verification miss; any
+/// other newly failing successful tree stops dependent work.
+async fn run_replay_turn(
+    plans: Vec<memory::ReplayPlan>,
+    executor: &mut ExecutorConn,
+    session_id: &str,
+    tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let _ = tx
+        .send(Ok(service::pack(
+            session_id,
+            PilotStreamBody::TextChunk(
+                "已命中完整历史方案，跳过重新规划，按原始顺序重放执行。".to_string(),
+            ),
+        )))
+        .await;
+
+    let total = plans.len();
+    let mut final_text = String::new();
+    let mut failed = false;
+    let mut run_ids: HashMap<(String, String), String> = HashMap::new();
+    for (index, replay) in plans.into_iter().enumerate() {
+        let mut retry_count = 0;
+        loop {
+            if *cancel_rx.borrow() {
+                final_text = format!("记忆重放已在第 {}/{} 步开始前中断。", index + 1, total);
+                failed = true;
+                break;
+            }
+            let mut plan = replay.plan.clone();
+            if retry_count > 0 {
+                plan.plan_id = Uuid::new_v4().to_string();
+            }
+            let bound = bind_replay_run_ids(&mut plan, &run_ids);
+            info!(
+                "[pilot] replay {}/{}: saved_plan_id={} expected_success={} bound_run_ids={} retry={}",
+                index + 1,
+                total,
+                replay.saved_plan_id,
+                replay.expected_success,
+                bound,
+                retry_count,
+            );
+            let _ = tx
+                .send(Ok(service::pack(
+                    session_id,
+                    PilotStreamBody::Plan(plan.clone()),
+                )))
+                .await;
+
+            let (events_tx, mut events_rx) = mpsc::channel::<ReplayEvent>(64);
+            let runtime_plan_id = plan.plan_id.clone();
+            tokio::spawn(drive_replay_plan(plan, executor.graph.clone(), events_tx));
+
+            let mut outcome = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        cancel_executor_plan(executor, &runtime_plan_id).await;
+                        final_text = format!(
+                            "记忆重放已在第 {}/{} 步中断，当前 Executor 计划已取消。",
+                            index + 1,
+                            total,
+                        );
+                        failed = true;
+                        break;
+                    }
+                    event = events_rx.recv() => {
+                        let Some(event) = event else {
+                            break;
+                        };
+                        match event {
+                            ReplayEvent::NodeState {
+                                plan_id,
+                                node_state,
+                            } => {
+                                let mut node_state = *node_state;
+                                node_state.plan_id = plan_id;
+                                let _ = tx
+                                    .send(Ok(service::pack(
+                                        session_id,
+                                        PilotStreamBody::NodeState(node_state),
+                                    )))
+                                    .await;
+                            }
+                            ReplayEvent::Done {
+                                plan_id,
+                                results,
+                                any_failed,
+                                canceled,
+                            } => {
+                                outcome = Some((plan_id, results, any_failed, canceled));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if failed {
+                break;
+            }
+
+            let Some((plan_id, results, any_failed, canceled)) = outcome else {
+                final_text = format!(
+                    "记忆重放第 {}/{} 步的 Executor 事件流提前结束，已停止后续步骤。",
+                    index + 1,
+                    total,
+                );
+                failed = true;
+                break;
+            };
+            record_replay_run_ids(&results, &mut run_ids);
+            if (any_failed || canceled)
+                && replay.expected_success
+                && retry_count == 0
+                && replay_navigation_failure_is_retryable(&results)
+            {
+                retry_count += 1;
+                warn!(
+                    "[pilot] replay {}/{}: saved_plan_id={} navigation failed; retrying once",
+                    index + 1,
+                    total,
+                    replay.saved_plan_id,
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        final_text = format!(
+                            "记忆重放已在第 {}/{} 步重试前中断。",
+                            index + 1,
+                            total,
+                        );
+                        failed = true;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                if failed {
+                    break;
+                }
+                continue;
+            }
+            if any_failed || canceled {
+                if replay.expected_success {
+                    final_text = format!(
+                        "记忆重放第 {}/{} 步出现新失败（历史 plan_id={}，本次 plan_id={}），已停止依赖步骤。",
+                        index + 1,
+                        total,
+                        replay.saved_plan_id,
+                        plan_id,
+                    );
+                    failed = true;
+                } else {
+                    final_text = format!(
+                        "已重放历史未成功步骤 {}/{}（历史 plan_id={}），继续执行其后的恢复步骤。",
+                        index + 1,
+                        total,
+                        replay.saved_plan_id,
+                    );
+                }
+            } else {
+                final_text = format!(
+                    "已按历史方案完成执行（{}/{}，历史 plan_id={}）。",
+                    index + 1,
+                    total,
+                    replay.saved_plan_id,
+                );
+            }
+            break;
+        }
+        if failed {
+            break;
+        }
+    }
+
+    let _ = tx
+        .send(Ok(service::pack(
+            session_id,
+            PilotStreamBody::FinalText(final_text),
+        )))
+        .await;
+    !failed
 }
 
 fn build_forest_block(
@@ -1256,6 +1772,8 @@ async fn publish_stream(
                 .filter(|node| node.node_kind == RTDL_REPEAT)
                 .map(|node| (node.op_id.clone(), node.repeat_count))
                 .collect(),
+            plan_json: Some(plan_to_json(plan)),
+            raw_rtdl: None,
         },
     );
     let ended = live.complete || live.output.is_none();
@@ -1359,7 +1877,13 @@ pub async fn run_turn(
     // rename it freely. contract_id is the stable identity.
     let search_memory_target = initial_caps
         .iter()
-        .find(|(_, cap)| cap.contract_id == "robonix/service/memory/search")
+        .find(|(_, cap)| cap.contract_id == "robonix/service/memory/ptdl_retrieve")
+        .map(|(provider_id, cap)| (provider_id.clone(), cap.contract_id.clone()));
+
+    // The `ptdl_remember` capability saves finished plans back to the store.
+    let remember_memory_target = initial_caps
+        .iter()
+        .find(|(_, cap)| cap.contract_id == "robonix/service/memory/ptdl_remember")
         .map(|(provider_id, cap)| (provider_id.clone(), cap.contract_id.clone()));
 
     // 1b. Pre-fetch long-term memory
@@ -1368,7 +1892,7 @@ pub async fn run_turn(
     let memory_prompt = if skip_memory_prefetch(&task.text) {
         String::new()
     } else {
-        match memory::prefetch(&task.text, executor, search_memory_target).await {
+        match memory::prefetch(&task.text, executor, search_memory_target.clone()).await {
             Some(mem) => format!(
                 "\n\n## Relevant past memories (historical hints only)\n\n\
                  These entries may be stale or task-specific. They are not current robot state, \
@@ -1389,6 +1913,47 @@ pub async fn run_turn(
     }
     send_task_state(tx, &session_id, tasks).await;
 
+    // Direct replay: an identical question with a saved successful plan
+    // dispatches that plan straight to Executor — no VLM re-planning. This is
+    // best-effort: try_replay returns empty for new questions, failed/canceled
+    // histories, or a missing memory provider, and we fall through to planning.
+    let replay_plans = if skip_memory_prefetch(&task.text) {
+        Vec::new()
+    } else {
+        memory::try_replay(&task.text, executor, search_memory_target).await
+    };
+    if !replay_plans.is_empty() {
+        info!(
+            "[pilot] direct replay: \"{}\" → saved plan(s), skipping re-planning",
+            task.text
+        );
+        let replay_succeeded =
+            run_replay_turn(replay_plans, executor, &session_id, tx, &mut term_signal).await;
+        let _ = tx
+            .send(Ok(service::pack(
+                &session_id,
+                PilotStreamBody::Status(SessionStatusEvent {
+                    session_id: session_id.clone(),
+                    state: if replay_succeeded {
+                        SessionState::Completed as u32
+                    } else {
+                        SessionState::Failed as u32
+                    },
+                    message: String::new(),
+                }),
+            )))
+            .await;
+        return Ok(());
+    }
+
+    // Save finished trees back to memory as they complete, keyed by this turn's
+    // raw user query so a later identical question can replay them.
+    let mut plan_memory = PlanMemory {
+        executor_graph: Some(executor.graph.clone()),
+        remember_target: remember_memory_target.clone(),
+        user_query: task.text.trim().to_string(),
+    };
+
     let max_rounds = max_tool_rounds();
     let mut round: u32 = 0;
 
@@ -1407,7 +1972,17 @@ pub async fn run_turn(
     // The session's trees outlive turns. Take in what trees from earlier turns
     // reported since the last turn ended, before planning.
     while let Ok(event) = forest.interrupt_rx.try_recv() {
-        handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await;
+        handle_interrupt(
+            event,
+            forest,
+            history,
+            tasks,
+            round,
+            &session_id,
+            tx,
+            &mut plan_memory,
+        )
+        .await;
     }
     let mut should_plan = true;
     let mut catalog_view = CatalogView::default();
@@ -1426,8 +2001,17 @@ pub async fn run_turn(
 
     'supervisor: loop {
         while let Ok(event) = forest.interrupt_rx.try_recv() {
-            should_plan |=
-                handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await;
+            should_plan |= handle_interrupt(
+                event,
+                forest,
+                history,
+                tasks,
+                round,
+                &session_id,
+                tx,
+                &mut plan_memory,
+            )
+            .await;
         }
         // Archive what the last iteration added, before anything can compact it.
         clock_result!(transcript.record(history, tasks));
@@ -1491,7 +2075,10 @@ pub async fn run_turn(
                 ev = forest.interrupt_rx.recv() => {
                     // The session holds a sender, so the channel never closes.
                     if let Some(event) = ev
-                        && handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await
+                        && handle_interrupt(
+                            event, forest, history, tasks, round, &session_id, tx, &mut plan_memory,
+                        )
+                        .await
                     {
                         should_plan = true;
                     }
@@ -1787,7 +2374,17 @@ pub async fn run_turn(
                     .context("execution feedback channel closed")?;
                 let failure_seen = matches!(&event, TreeInterrupt::NodeState { plan_id, node_state, .. }
                     if plan_id == &failed_plan_id && matches!(node_state.state, 3..=5));
-                handle_interrupt(event, forest, history, tasks, round, &session_id, tx).await;
+                handle_interrupt(
+                    event,
+                    forest,
+                    history,
+                    tasks,
+                    round,
+                    &session_id,
+                    tx,
+                    &mut plan_memory,
+                )
+                .await;
                 if failure_seen {
                     break;
                 }
@@ -2710,6 +3307,8 @@ mod tests {
                                     call_signatures: HashMap::new(),
                                     steps: Vec::new(),
                                     repeat_counts: HashMap::new(),
+                                    plan_json: None,
+                                    raw_rtdl: None,
                                 },
                             );
                             let task = Task {
@@ -3237,6 +3836,8 @@ mod tests {
                         capability: capability.into(),
                     }],
                     repeat_counts: HashMap::new(),
+                    plan_json: None,
+                    raw_rtdl: None,
                 },
             );
         }
@@ -3300,6 +3901,8 @@ mod tests {
                     },
                 ],
                 repeat_counts: HashMap::new(),
+                plan_json: None,
+                raw_rtdl: None,
             },
         );
         let prompt = build_forest_block(&forest, &HashSet::new(), &TaskTable::default());
@@ -3623,6 +4226,8 @@ mod tests {
                     call_signatures: super::plan_call_signatures(&plan),
                     steps: Vec::new(),
                     repeat_counts: HashMap::new(),
+                    plan_json: None,
+                    raw_rtdl: None,
                 },
             );
             let signature = super::call_signature(&call);
@@ -3657,6 +4262,7 @@ mod tests {
                     0,
                     "session",
                     &tx,
+                    &mut Default::default(),
                 )
                 .await;
                 // The parent has not terminated and Completion has not arrived.
@@ -3750,6 +4356,8 @@ mod tests {
                 call_signatures: HashMap::new(),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                plan_json: None,
+                raw_rtdl: None,
             };
             forest.trees.insert("failed".into(), meta());
             let mut tasks = TaskTable::default();
@@ -3766,7 +4374,8 @@ mod tests {
                     &mut tasks,
                     0,
                     "session",
-                    &tx
+                    &tx,
+                    &mut Default::default(),
                 )
                 .await
             );
@@ -3798,6 +4407,7 @@ mod tests {
                     1,
                     "session",
                     &tx,
+                    &mut Default::default(),
                 )
                 .await;
                 assert_eq!(
@@ -3939,6 +4549,8 @@ mod tests {
                 call_signatures: HashMap::new(),
                 steps: Vec::new(),
                 repeat_counts: HashMap::new(),
+                plan_json: None,
+                raw_rtdl: None,
             },
         );
         let targets = vec!["7".to_string()];

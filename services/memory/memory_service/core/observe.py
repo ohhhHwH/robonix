@@ -1,6 +1,8 @@
 """VLM helpers — image description and question answering.
 
-Reuses Pilot's VLM config (VLM_BASE_URL / VLM_API_KEY / VLM_MODEL).
+VLM config priority:
+  MEM_VLM_BASE_URL/KEY/MODEL  >  VLM_BASE_URL/KEY/MODEL (Pilot)  >  OPENAI_*
+
 Falls back to template-based summary when VLM is unavailable.
 
 Image saving is handled by ``RememberPipeline`` — when ``image_base64``
@@ -29,11 +31,12 @@ from .types import ObjectCoord
 
 log = logging.getLogger("scribe_mem")
 
-# ── VLM config (reuses Pilot's env vars) ───────────────────────────────────
+# ── VLM config ─────────────────────────────────────────────────────────
+# Priority: MEM_VLM_*  >  VLM_* (Pilot)  >  OPENAI_*  >  "gpt-4.1"
 
 def _vlm_config() -> dict:
     """VLM endpoint; an explicit endpoint wins over the catalog."""
-    if not explicit_env_set("VLM_BASE_URL"):
+    if not explicit_env_set("MEM_VLM_BASE_URL", "VLM_BASE_URL"):
         target = resolve_from_env(
             Requirements(features=("vision",), max_output_tokens=256)
         )
@@ -45,11 +48,14 @@ def _vlm_config() -> dict:
                 "requires_key": target.api_key_env is not None,
             }
     return {
-        "base_url": (os.environ.get("VLM_BASE_URL")
+        "base_url": (os.environ.get("MEM_VLM_BASE_URL")
+                     or os.environ.get("VLM_BASE_URL")
                      or os.environ.get("OPENAI_BASE_URL") or "").strip(),
-        "api_key": (os.environ.get("VLM_API_KEY")
+        "api_key": (os.environ.get("MEM_VLM_API_KEY")
+                    or os.environ.get("VLM_API_KEY")
                     or os.environ.get("OPENAI_API_KEY") or "").strip(),
-        "model": (os.environ.get("VLM_MODEL")
+        "model": (os.environ.get("MEM_VLM_MODEL")
+                  or os.environ.get("VLM_MODEL")
                   or os.environ.get("OPENAI_MODEL") or "gpt-4.1").strip(),
         "requires_key": True,
     }
@@ -139,6 +145,11 @@ async def _vlm_describe(
 
 # ── VLM QA over stored images + memory context ─────────────────────────────
 
+# Max images sent together to the VLM for a question.  Kept at 4 so a query
+# about the scene's bags can ship every candidate's frame in one call and let
+# the VLM tell type/colour apart, instead of capping at 3 and dropping one.
+VLM_QA_MAX_IMAGES = 4
+
 _VLM_QA_PROMPT = (
     "You are answering questions about scenes an embodied robot observed "
     "during its patrol. Below are:\n"
@@ -157,6 +168,7 @@ async def vlm_answer_question(
     image_paths: List[str],
     node_contexts: List[str] | None = None,
     image_root: str = "",
+    image_store=None,
 ) -> Optional[str]:
     """Send user query + node context + stored images to VLM, return answer.
 
@@ -164,7 +176,8 @@ async def vlm_answer_question(
     nodes carry ``image_refs``.  The VLM receives:
       - The user's question
       - Memory node context (summary, tags, objects, spatial)
-      - The actual image files loaded from disk
+      - The actual image files (loaded from Mongo via *image_store* when the
+        refs are ``mongo:`` markers, else from disk)
 
     Returns None when VLM is unavailable or on any failure.
     """
@@ -175,27 +188,33 @@ async def vlm_answer_question(
     import httpx
     from robonix_api.llm import metrics
 
-    # Load images from disk
+    # Load images (lazy: Mongo markers resolve through ImageStore, else disk).
     content_parts: List[Dict[str, Any]] = []
     root = Path(image_root) if image_root else Path(_DEFAULT_IMAGE_ROOT).parent.parent
 
-    for rel_path in image_paths[:3]:  # cap at 3 images to stay within context
-        abs_path = root / rel_path
-        if not abs_path.exists():
-            log.debug("vlm_qa: image not found: %s", abs_path)
-            continue
-        try:
-            img_bytes = abs_path.read_bytes()
-            img_b64 = base64.b64encode(img_bytes).decode("ascii")
-            # Detect format from extension: .jpg → jpeg, .png → png
-            suffix = abs_path.suffix.lower()
-            mime = "jpeg" if suffix in (".jpg", ".jpeg") else "png"
-            content_parts.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/{mime};base64,{img_b64}"},
-            })
-        except Exception as e:
-            log.warning("vlm_qa: failed to read image %s: %s", abs_path, e)
+    for rel_path in image_paths[:VLM_QA_MAX_IMAGES]:
+        img_bytes: Optional[bytes] = None
+        if image_store is not None and rel_path.startswith("mongo:"):
+            img_bytes = image_store.read_bytes_by_ref(rel_path)
+        if img_bytes is None:
+            abs_path = root / rel_path
+            if not abs_path.exists():
+                log.debug("vlm_qa: image not found: %s", abs_path)
+                continue
+            try:
+                img_bytes = abs_path.read_bytes()
+            except Exception as e:
+                log.warning("vlm_qa: failed to read image %s: %s", abs_path, e)
+                continue
+
+        img_b64 = base64.b64encode(img_bytes).decode("ascii")
+        # Detect format: marker refs are Mongo JPEGs; disk paths use extension.
+        suffix = Path(rel_path).suffix.lower()
+        mime = "jpeg" if suffix in (".jpg", ".jpeg") else "png"
+        content_parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/{mime};base64,{img_b64}"},
+        })
 
     # Build text prompt with memory context + user question
     text_prompt = _VLM_QA_PROMPT

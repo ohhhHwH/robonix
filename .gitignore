@@ -34,6 +34,7 @@ rust/provider/
 rbnx-boot
 tmp*
 .libero/
+Scribe/maps
 
 # memory service
 agent_milvus.db*
@@ -70,3 +71,5 @@ develop_specs/
 *.egg-info/
 
 testing/webots_rtdl
+# Local Webots installer package
+examples/webots/sim/*.deb

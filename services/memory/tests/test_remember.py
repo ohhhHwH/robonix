@@ -68,6 +68,70 @@ class TestSummaryGeneration:
         assert "failed" in s
 
 
+class TestPlanTagExtraction:
+    """Tag extraction with explicit kv.task_type='plan'."""
+
+    def test_plan_task_type_from_kv(self):
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="去厨房拿可乐")
+        kv = {"task_type": "plan", "success": "true", "difficulty": "medium"}
+        tags = _rule_based_tag_extraction(lr, None, kv)
+        assert tags.task_type == "plan"
+        assert tags.action_type == "plan"
+        assert tags.success is True
+        assert tags.difficulty == "medium"
+
+    def test_plan_with_scene_from_kv(self):
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="navigate to kitchen")
+        kv = {"task_type": "plan", "success": "true",
+              "scene_type": "kitchen"}
+        tags = _rule_based_tag_extraction(lr, None, kv)
+        assert tags.task_type == "plan"
+        assert tags.scene_type == "kitchen"
+
+    def test_plan_kv_overrides_keyword_matching(self):
+        """When kv says 'plan', keyword matching is skipped entirely."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="grasped cup in the kitchen")  # would normally match kitchen/grasp
+        kv = {"task_type": "plan", "success": "true"}
+        tags = _rule_based_tag_extraction(lr, None, kv)
+        # Keyword matching skipped → no scene_type from msg
+        assert tags.task_type == "plan"
+        assert tags.scene_type == ""  # not "kitchen"
+
+
+class TestPlanSummaryGeneration:
+    """Summary generation for plan-type memories."""
+
+    def test_plan_summary_basic(self):
+        lr = LogRecord(ts=1, level="Info", tag="pilot",
+                       msg="去厨房拿可乐")
+        kv = {
+            "task_type": "plan",
+            "plan_query": "去厨房拿可乐",
+            "plan_description": "navigate to kitchen and grasp cola",
+            "plan_steps": "1. navigate\n2. grasp\n3. return",
+        }
+        s = _generate_summary(lr, None, kv)
+        assert "successful plan" in s
+        assert "去厨房拿可乐" in s
+        assert "navigate to kitchen and grasp cola" in s
+
+    def test_plan_summary_without_description(self):
+        lr = LogRecord(ts=1, level="Info", tag="pilot",
+                       msg="去客厅检查设备")
+        kv = {
+            "task_type": "plan",
+            "plan_query": "去客厅检查设备",
+            "plan_steps": "1. [tiago_navigation.navigate_to_goal] navigate to living room\n2. [camera.camera_snapshot] take photo",
+        }
+        s = _generate_summary(lr, None, kv)
+        assert "successful plan" in s
+        assert "去客厅检查设备" in s
+        assert "[2 steps]" in s
+
+
 class TestRememberPipeline:
     def setup_method(self):
         self.tmp = tempfile.mkdtemp()
@@ -164,6 +228,264 @@ class TestRememberPipeline:
         assert len(node.image_refs) >= 1
         assert "frame_0001.jpg" in node.image_refs[0]
 
+    # ── Plan-type memory tests (ptdl_store only, NOT graph_store) ───────
+
+    def test_plan_node_skips_graph_store(self):
+        """Plan nodes go to ptdl_store only — graph_store is untouched."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="去厨房拿瓶可乐")
+        kv = {
+            "task_type": "plan",
+            "success": "true",
+            "plan_query": "去厨房拿瓶可乐",
+            "plan_description": "navigate→grasp→return",
+            "plan_steps": "1. [tiago_navigation.navigate_to_goal] navigate to kitchen\n"
+                          "2. [tiago_gripper.grasp_object] grasp cola\n"
+                          "3. [tiago_navigation.navigate_to_goal] return",
+        }
+        req = RememberRequest(session_id="s-plan", plan_id="p-plan",
+                              log_record=lr, kv=kv)
+        resp = self._run(req)
+        # Plan returns -1 (not in graph_store)
+        assert resp.node_id == -1, f"plan should return -1, got {resp.node_id}"
+        assert self.graph.get_node(-1) is None
+        assert self.graph.count() == 0, "plan must not add graph nodes"
+
+        # Verify ptdl_store received it
+        from memory_service.storage.ptdl_store import get_ptdl_store
+        ptdl = get_ptdl_store()
+        entries = ptdl.list_all()
+        assert len(entries) >= 1
+        last = entries[-1]
+        assert last["query"] == "去厨房拿瓶可乐"
+        assert last["description"] == "navigate→grasp→return"
+        assert len(last["steps"]) == 3
+
+    def test_plan_node_not_in_tag_index(self):
+        """Plan nodes skip tag_index — only ptdl_store receives them."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="检查客厅设备")
+        kv = {
+            "task_type": "plan",
+            "success": "true",
+            "plan_query": "检查客厅设备",
+            "plan_description": "inspect living room equipment",
+            "plan_steps": "1. navigate\n2. camera_snapshot",
+        }
+        req = RememberRequest(session_id="s-plan2", plan_id="p-plan2",
+                              log_record=lr, kv=kv)
+        resp = self._run(req)
+        assert resp.node_id == -1
+
+        # tag_index should NOT have this plan
+        from memory_service.core.types import TagFilter
+        tf = TagFilter(task_type="plan")
+        candidates = self.tags.query(tf)
+        assert len(candidates) == 0, \
+            "plan should not appear in tag_index"
+
+    def test_plan_node_saved_to_ptdl_store(self):
+        """Plan summary shows in ptdl_store entry, not graph_store."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="巡逻办公室")
+        kv = {
+            "task_type": "plan",
+            "plan_query": "巡逻办公室",
+            "plan_description": "patrol the office area",
+            "plan_steps": "1. nav\n2. inspect\n3. nav",
+        }
+        req = RememberRequest(session_id="s-plan3", plan_id="p-plan3",
+                              log_record=lr, kv=kv)
+        resp = self._run(req)
+        assert resp.node_id == -1
+
+        from memory_service.storage.ptdl_store import get_ptdl_store
+        ptdl = get_ptdl_store()
+        entries = ptdl.list_all()
+        found = any(e["query"] == "巡逻办公室" for e in entries)
+        assert found, "plan should be in ptdl_store"
+
+    def test_plan_node_not_in_vector_store(self):
+        """Plan nodes skip vector_store — no embedding in graph."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="拿可乐")
+        kv = {
+            "task_type": "plan",
+            "plan_query": "去厨房拿可乐",
+            "plan_description": "fetch cola from kitchen",
+            "plan_steps": "1. [nav] to kitchen\n2. [grasp] cola",
+        }
+        req = RememberRequest(session_id="s-plan4", plan_id="p-plan4",
+                              log_record=lr, kv=kv)
+        resp = self._run(req)
+        assert resp.node_id == -1
+
+        # vector_store should be empty (no graph nodes to embed)
+        assert self.vectors.count() == 0, \
+            "plan must not add to vector_store"
+
+    def test_plan_node_not_in_tag_query(self):
+        """TagIndex query with task_type='plan' returns empty after plan save."""
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="go to kitchen")
+        kv = {"task_type": "plan", "success": "true",
+              "plan_query": "go to kitchen", "plan_description": "nav",
+              "plan_steps": "1. nav"}
+        req = RememberRequest(session_id="s-plan5", plan_id="p-plan5",
+                              log_record=lr, kv=kv)
+        self._run(req)
+
+        from memory_service.core.types import TagFilter
+        tf = TagFilter(task_type="plan")
+        candidates = self.tags.query(tf)
+        assert len(candidates) == 0, \
+            "plan must not be in tag_index"
+
+    def test_ptdl_store_separate_from_graph(self):
+        """Plans and observations live in different stores."""
+        # Save a regular observation
+        lr_obs = LogRecord(ts=100, level="Info", tag="camera",
+                           msg="observed couch")
+        req_obs = RememberRequest(session_id="s", plan_id="p", log_record=lr_obs)
+        self._run(req_obs)
+        assert self.graph.count() == 1
+
+        # Save a plan — doesn't touch graph
+        kv = {"task_type": "plan", "success": "true",
+              "plan_query": "walk to door", "plan_description": "nav",
+              "plan_steps": "1. walk"}
+        lr_plan = LogRecord(ts=200, level="Info", tag="pilot",
+                            msg="walk to door")
+        req_plan = RememberRequest(session_id="s-plan6", plan_id="p-plan6",
+                                   log_record=lr_plan, kv=kv)
+        self._run(req_plan)
+        # Graph still has only 1 node (the observation)
+        assert self.graph.count() == 1
+
+
+class TestPlanObserveMixedRecall:
+    """Integration: observations go to graph, plans go to ptdl_store.
+
+    The two stores are independent — observation queries don't see plans
+    and vice versa.
+    """
+
+    def setup_method(self):
+        self.tmp = tempfile.mkdtemp()
+        self.graph = GraphStore(data_dir=self.tmp)
+        self.tags = TagIndex()
+        cfg = EmbeddingModelConfig(dim=8)
+        self.vectors = VectorStore(config=cfg, alpha=0.3)
+        self.pipeline = RememberPipeline(self.graph, self.tags, self.vectors)
+
+    def teardown_method(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, req):
+        return asyncio.run(self.pipeline.execute(req))
+
+    def test_plan_and_observation_separated_by_task_type(self):
+        """Observations are in graph+tag_index; plans are only in ptdl_store."""
+        from memory_service.core.types import TagFilter
+
+        # Save 2 observations
+        for i, msg in enumerate([
+            "robot scanned the corridor for fire equipment",
+            "robot explored the office area",
+        ]):
+            lr = LogRecord(ts=100 + i, level="Info", tag="camera", msg=msg)
+            req = RememberRequest(session_id="s", plan_id="p",
+                                  log_record=lr)
+            self._run(req)
+
+        # Save 2 plans
+        for kv in [
+            {"task_type": "plan", "success": "true",
+             "plan_query": "巡逻走廊检查灭火器",
+             "plan_description": "patrol corridor for fire equipment",
+             "plan_steps": "1. [nav] to corridor\n2. [cam] snapshot"},
+            {"task_type": "plan", "success": "true",
+             "plan_query": "检查办公室电脑",
+             "plan_description": "inspect office computers",
+             "plan_steps": "1. [nav] to office\n2. [cam] inspect"},
+        ]:
+            lr = LogRecord(ts=200, level="Info", tag="pilot",
+                           msg=kv["plan_query"])
+            req = RememberRequest(session_id="s", plan_id="p",
+                                  log_record=lr, kv=kv)
+            resp = self._run(req)
+            assert resp.node_id == -1  # plans go to ptdl only
+
+        # Graph has only observations
+        assert self.graph.count() == 2
+
+        # TagIndex has only observations
+        tf_explore = TagFilter(task_type="explore")
+        obs_candidates = self.tags.query(tf_explore)
+        assert len(obs_candidates) == 2
+
+        # TagIndex has NO plans
+        tf_plan = TagFilter(task_type="plan")
+        plan_candidates = self.tags.query(tf_plan)
+        assert len(plan_candidates) == 0
+
+    def test_ptdl_plans_not_in_graph_weight(self):
+        """Plan weight is irrelevant — plans aren't in graph_store at all."""
+        # Save observation
+        lr_obs = LogRecord(ts=100, level="Info", tag="camera",
+                           msg="observed laptop in office")
+        req_obs = RememberRequest(session_id="s", plan_id="p", log_record=lr_obs)
+        resp_obs = self._run(req_obs)
+        node_obs = self.graph.get_node(resp_obs.node_id)
+        assert node_obs.weight == 0.5
+
+        # Save plan — doesn't touch graph weight
+        kv = {"task_type": "plan", "success": "true",
+              "plan_query": "check office", "plan_description": "inspect",
+              "plan_steps": "1. nav\n2. snap"}
+        lr_plan = LogRecord(ts=200, level="Info", tag="pilot",
+                            msg="check office")
+        req_plan = RememberRequest(session_id="s", plan_id="p",
+                                   log_record=lr_plan, kv=kv)
+        resp_plan = self._run(req_plan)
+        assert resp_plan.node_id == -1
+
+        # Graph unchanged — only the observation with weight 0.5
+        assert self.graph.count() == 1
+
+    def test_ptdl_store_has_plans_graph_has_observations(self):
+        """Same query text → plan goes to ptdl, obs goes to graph."""
+        # Plan save
+        kv = {"task_type": "plan", "success": "true",
+              "plan_query": "go to kitchen",
+              "plan_description": "navigate",
+              "plan_steps": "1. [nav] navigate to kitchen"}
+        lr = LogRecord(ts=100, level="Info", tag="pilot",
+                       msg="go to kitchen")
+        req_plan = RememberRequest(session_id="s", plan_id="p",
+                                   log_record=lr, kv=kv)
+        resp_plan = self._run(req_plan)
+        assert resp_plan.node_id == -1
+
+        # Observation save (same msg but different path)
+        lr_obs = LogRecord(ts=200, level="Info", tag="camera",
+                           msg="go to kitchen")
+        req_obs = RememberRequest(session_id="s", plan_id="p",
+                                  log_record=lr_obs)
+        resp_obs = self._run(req_obs)
+        # Observation IS in graph_store
+        obs_node = self.graph.get_node(resp_obs.node_id)
+        assert obs_node is not None
+        assert obs_node.node_type == NodeType.SHORT_TERM
+        assert obs_node.weight == 0.5
+
+        # ptdl_store has the plan
+        from memory_service.storage.ptdl_store import get_ptdl_store
+        ptdl = get_ptdl_store()
+        entries = ptdl.list_all()
+        plans = [e for e in entries if e["query"] == "go to kitchen"]
+        assert len(plans) >= 1
+
 
 # ── Runner ───────────────────────────────────────────────────────────────
 
@@ -171,7 +493,9 @@ if __name__ == "__main__":
     import logging, traceback
     logging.disable(logging.CRITICAL)  # suppress TextEmbedder warnings
 
-    tests = [TestTagExtraction(), TestSummaryGeneration(), TestRememberPipeline()]
+    tests = [TestTagExtraction(), TestPlanTagExtraction(),
+             TestSummaryGeneration(), TestPlanSummaryGeneration(),
+             TestRememberPipeline(), TestPlanObserveMixedRecall()]
     passed = failed = 0
     for obj in tests:
         cls_name = type(obj).__name__

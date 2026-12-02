@@ -27,6 +27,7 @@ members = [
     "system/pilot",
     "system/scribe",
     "system/soma",
+    "system/task-verification",
     "system/vitals",
     "tools/rbnx",
     "tools/codegen",
@@ -91,4 +92,5 @@ crossterm = "0.29.0"
 robonix-chronos-clock = { path = "system/chronos/clock" }
 robonix-codegen = { path = "tools/codegen" }
 robonix-scribe = { path = "system/scribe" }
+robonix-task-verification = { path = "system/task-verification" }
 robonix-llm-metrics = { path = "system/llm-metrics" }

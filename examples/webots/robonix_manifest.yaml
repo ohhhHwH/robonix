@@ -183,6 +183,22 @@ service:
       yaw_tolerance_rad: 0.35
       observation_timeout_s: 5.0
 
+  # task_verifier — task-level (goal) verification: one last frame + one VLM
+  # call gates whether a task's plan set is committed to memory. Opt-in: list
+  # it with `task_verification_enabled: true` (rbnx boot sets
+  # ROBONIX_TASK_VERIFICATION_ENABLED so Liaison and the Executor write the
+  # handoff files this process consumes).
+  #- name: task_verifier
+  #  path: ${ROBONIX_SOURCE_PATH}/services/verifiers/task_verifier
+  #  config:
+  #    task_verification_enabled: true
+  #    camera_provider_id: tiago_camera
+  #    vlm:
+  #      base_url: https://api.deepseek.com
+  #      api_key: ${VLM_API_KEY}
+  #      model: deepseek-flash
+  #    timeout_s: 60
+
   # nav2_wrapper_rbnx IS the navigation service for this deploy.
   #
   # Wraps a standard Nav2 stack. Discovers its inputs through atlas — /map

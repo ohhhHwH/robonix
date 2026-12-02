@@ -24,6 +24,7 @@
 mod access;
 mod handsfree;
 mod pb;
+mod verification;
 mod voice;
 
 use access::{AccessControlConfig, AccessDecision};
@@ -281,6 +282,7 @@ impl LiaisonPipeline {
         mut task: Task,
     ) -> Result<mpsc::Receiver<Result<PilotEvent, Status>>> {
         ensure_user_id(&mut task);
+        ensure_task_id(&mut task);
         let user_id = task_user_id(&task);
         match self.access.authorize_user(&user_id) {
             AccessDecision::Allow {
@@ -300,6 +302,16 @@ impl LiaisonPipeline {
         }
         let (tx, rx) = mpsc::channel(64);
 
+        // The entry `Task.task_id` is the execution key: Pilot already dedupes
+        // re-submissions on `(session_id, task_id)`, so reusing it here yields
+        // "new execution → new id, re-submit → same id" without a new concept.
+        let execution_id = task.task_id.clone();
+        let mut observation = verification::TaskObserver::new(
+            execution_id,
+            task.session_id.clone(),
+            task.text.clone(),
+        );
+
         let pilot_ep = match resolve_pilot_endpoint(&self.atlas).await {
             Some(ep) => ep,
             None => self.pilot_endpoint_default.clone(),
@@ -315,6 +327,9 @@ impl LiaisonPipeline {
         let mut grpc = response.into_inner();
         tokio::spawn(async move {
             while let Some(item) = grpc.next().await {
+                if let Ok(event) = &item {
+                    verification::submit(&mut observation, event);
+                }
                 if tx
                     .send(item.map_err(|e| Status::internal(e.to_string())))
                     .await
@@ -323,6 +338,7 @@ impl LiaisonPipeline {
                     break;
                 }
             }
+            verification::flush(&mut observation);
         });
         Ok(rx)
     }
@@ -393,6 +409,15 @@ fn ensure_user_id(task: &mut Task) {
         obj.entry("modality").or_insert(serde_json::json!(modality));
     }
     task.context_json = ctx.to_string();
+}
+
+/// Default an empty `task_id` to a fresh UUID so the API path (where the client
+/// may omit it) still yields a stable execution key. Mirrors Pilot's own
+/// defaulting in `SubmitTask`.
+fn ensure_task_id(task: &mut Task) {
+    if task.task_id.trim().is_empty() {
+        task.task_id = Uuid::new_v4().to_string();
+    }
 }
 
 fn task_user_id(task: &Task) -> String {
@@ -1228,5 +1253,32 @@ mod tests {
             timestamp_ms: 0,
         };
         assert_eq!(task_user_id(&t), "local:alice");
+    }
+
+    #[test]
+    fn ensure_task_id_fills_empty_and_preserves_caller_value() {
+        let mut empty = Task {
+            task_id: "".into(),
+            session_id: "s".into(),
+            source: 0,
+            text: "hi".into(),
+            audio_data: vec![],
+            context_json: String::new(),
+            timestamp_ms: 0,
+        };
+        ensure_task_id(&mut empty);
+        assert!(!empty.task_id.is_empty());
+
+        let mut provided = Task {
+            task_id: "client-request-1".into(),
+            session_id: "s".into(),
+            source: 0,
+            text: "hi".into(),
+            audio_data: vec![],
+            context_json: String::new(),
+            timestamp_ms: 0,
+        };
+        ensure_task_id(&mut provided);
+        assert_eq!(provided.task_id, "client-request-1");
     }
 }

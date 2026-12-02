@@ -8,7 +8,7 @@ use crate::plan_input::{EXECUTE_STREAM_NODE, PlanInput};
 use crate::rtdl_events;
 use crate::verification::VerificationPolicy;
 use robonix_atlas::client::AtlasClient;
-use robonix_scribe::info;
+use robonix_scribe::{info, warn};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -554,9 +554,16 @@ impl PlanScheduler {
                 .count(),
             started_at.elapsed().as_millis()
         );
-        if let Some(error) = self.error {
+        if let Some(error) = self.error.take() {
+            // An errored plan has still reached a terminal state: record it so
+            // the verification gate can close instead of waiting forever. The
+            // failure marker is explicit here rather than the `failed` variable
+            // (which folds in cancellation and root state) to keep the error
+            // path's semantics self-contained.
+            self.write_plan_handoff(true);
             let _ = self.tx.send(Err(error)).await;
         } else {
+            self.write_plan_handoff(failed);
             let _ = self
                 .tx
                 .send(Ok(rtdl_events::plan_complete(
@@ -564,6 +571,45 @@ impl PlanScheduler {
                     failed,
                 )))
                 .await;
+        }
+    }
+
+    /// Record this plan's terminal state for the task-level verification gate.
+    ///
+    /// Written once the plan reaches a terminal state — the `PlanComplete`
+    /// branch or an errored run — so the verification process can recover each
+    /// ordered plan's terminal state without another RPC. This is a best-effort
+    /// bypass: a missing or unwritable handoff root skips without affecting
+    /// execution.
+    fn write_plan_handoff(&self, any_failed: bool) {
+        use robonix_task_verification::handoff;
+        use robonix_task_verification::schema::{PlanRecord, SCHEMA_VERSION};
+        let (Some(root), Some(boot_id)) = (handoff::handoff_root(), handoff::boot_id()) else {
+            return;
+        };
+        let plan = self.input.plan();
+        let record = PlanRecord {
+            schema_version: SCHEMA_VERSION,
+            boot_id,
+            session_id: plan.session_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            plan_complete: true,
+            any_failed,
+            // No motion-end evidence at PlanComplete. A terminal plan only proves
+            // the execution tree finished (calls returned, stream closed, or the
+            // plan was canceled/failed) — not that the robot physically stopped.
+            // Keep `None`: the verification stage falls back to the
+            // plan-tree-complete / final-answer boundary rather than requiring a
+            // stop confirmation. `Some(true)` is reserved for a future
+            // control-side stop confirmation.
+            motion_finished: None,
+            completed_at_ms: handoff::now_epoch_ms(),
+        };
+        if let Err(error) = handoff::write_plan(&root, &record) {
+            warn!(
+                "[executor/rtdl] plan_id={} task verification handoff failed: {error:#}",
+                plan.plan_id
+            );
         }
     }
 }
@@ -969,5 +1015,94 @@ mod scheduling_tests {
         assert_eq!(states.last(), Some(&(0, RtdlNodeStateEnum::Failed as u32)));
         assert_eq!(plan_failed, Some(true));
         atlas_server.abort();
+    }
+
+    /// An errored plan (EOF before END) still writes a terminal plan record so
+    /// the verification gate can close instead of waiting forever.
+    #[tokio::test]
+    async fn error_path_writes_terminal_plan_record() {
+        // The handoff writer reads these env vars; scope them to this test. A
+        // panic before cleanup leaks them, which is harmless: every other test
+        // treats an unexpected handoff root as a no-op skip.
+        let manifest = std::env::temp_dir().join(format!("tv-exec-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("ROBONIX_TASK_VERIFICATION_ENABLED", "1");
+            std::env::set_var("RBNX_INVOCATION_CWD", manifest.as_os_str());
+            std::env::set_var("RBNX_BOOT_ID", "boot-exec");
+        }
+        let atlas_addr = reserve_address();
+        let atlas_server =
+            tokio::spawn(serve_atlas(Arc::new(AtlasRegistry::default()), atlas_addr));
+        let atlas = AtlasClient::connect_with_retry(
+            format!("http://{atlas_addr}"),
+            50,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("connect test Atlas");
+        let service = ExecutorServiceImpl::new(
+            atlas,
+            "executor".into(),
+            Arc::new(VerificationPolicy::new(true, vec![])),
+        );
+        let addr = reserve_address();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RobonixSystemExecutorExecuteStreamServer::new(
+                    service.clone(),
+                ))
+                .serve(addr),
+        );
+        // Wait for the server to accept connections before the client connects.
+        let _ = AtlasClient::connect_with_retry(
+            format!("http://{addr}"),
+            50,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let mut client =
+            RobonixSystemExecutorExecuteStreamClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+        // START without any nodes or END: closing the stream is EOF before END.
+        let mut response = client
+            .execute_stream(tokio_stream::iter(vec![ExecuteStreamInput {
+                message_kind: EXECUTE_STREAM_START,
+                plan_id: "err-plan".into(),
+                session_id: "err-sess".into(),
+                ..Default::default()
+            }]))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut errored = false;
+        while let Some(event) = response.next().await {
+            if event.is_err() {
+                errored = true;
+            }
+        }
+        assert!(errored, "EOF before END must surface as a stream error");
+        server.abort();
+        atlas_server.abort();
+        // The error path still wrote a terminal record with an explicit failure.
+        let key = robonix_task_verification::handoff::plan_key("boot-exec", "err-sess", "err-plan");
+        let path = manifest
+            .join("rbnx-boot")
+            .join("task-verification")
+            .join("boot-exec")
+            .join("plans")
+            .join(format!("{key}.json"));
+        let record: robonix_task_verification::schema::PlanRecord =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(record.plan_complete);
+        assert!(record.any_failed);
+        assert_eq!(record.motion_finished, None);
+        let _ = std::fs::remove_dir_all(&manifest);
+        unsafe {
+            std::env::remove_var("ROBONIX_TASK_VERIFICATION_ENABLED");
+            std::env::remove_var("RBNX_INVOCATION_CWD");
+            std::env::remove_var("RBNX_BOOT_ID");
+        }
     }
 }

@@ -482,6 +482,18 @@ async fn run_session(
         &req.context_json,
     )?;
 
+    // Observe the reply stream for the task-level verification bypass: record
+    // the question, final answer and ordered plan ids once the task closes.
+    // `build_task` already assigned a fresh UUID `task_id`, which doubles as the
+    // execution key — a re-submit shares it via Pilot's `(session_id, task_id)`
+    // dedup, so "new execution → new id, re-submit → same id" holds.
+    let execution_id = task.task_id.clone();
+    let mut observation = crate::verification::TaskObserver::new(
+        execution_id,
+        session_id.clone(),
+        transcript.clone(),
+    );
+
     let mut accumulated_text = String::new();
     // Track whether we've already spoken at least one per-plan answer, so the
     // end-of-turn fallback below doesn't double-speak.
@@ -515,6 +527,7 @@ async fn run_session(
                             first_pilot_logged = true;
                         }
                         accumulate_text(&ev, &mut accumulated_text);
+                        crate::verification::submit(&mut observation, &ev);
                         // Speak each narration segment the moment it completes.
                         // The model's per-plan answer streams as EVT_TEXT_CHUNK (0);
                         // a PLAN (1) / BATCH_RESULT (2) / FINAL_TEXT (4) event marks
@@ -595,6 +608,8 @@ async fn run_session(
             anyhow::bail!("Pilot unreachable at {pilot_endpoint}: {e}");
         }
     }
+
+    crate::verification::flush(&mut observation);
 
     info!(
         "[profile] pilot: turn done +{} ms ({} chars of answer text)",

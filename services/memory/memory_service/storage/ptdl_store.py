@@ -412,6 +412,78 @@ class PtdlStore:
                 return entry
         return None
 
+    # ── Failure records ────────────────────────────────────────────────
+    # Failures are the negative examples of plan memory.  Unlike ``add``
+    # (which stores the whole RTDL tree under sha1(query)), a failure stores
+    # only query + summary (no RTDL).  Its Milvus vector is embedded from the
+    # bare query text and keyed on sha1(query) — the same key space as
+    # successful plans — so ``vector_search`` resolves both together.
+
+    def save_failure(
+        self,
+        execution_id: str,
+        query: str,
+        failure_summary: str,
+        session_id: str = "",
+        boot_id: str = "",
+        timestamp_ns: int = 0,
+    ) -> None:
+        """Persist a failed plan (Mongo ``plan_failures`` + Milvus vector).
+
+        Idempotent on ``execution_id``: re-saving the same id replaces the
+        Mongo row and re-upserts the same sha1(query) Milvus vector.
+        """
+        if self._mongo is not None and self._mongo.available:
+            self._mongo.save_failure(
+                execution_id=execution_id,
+                query=query,
+                failure_summary=failure_summary,
+                session_id=session_id,
+                boot_id=boot_id,
+                timestamp_ns=timestamp_ns,
+            )
+        self._sync_failure_milvus(query, timestamp_ns)
+
+    def get_failure_by_key(self, key: str) -> Optional[Dict[str, Any]]:
+        """Return the failure record whose ``sha1(query)`` equals *key*."""
+        if self._mongo is not None and self._mongo.available:
+            return self._mongo.get_failure_by_key(key)
+        return None
+
+    def all_failures(self) -> List[Dict[str, Any]]:
+        """Return every saved failure record (Mongo ``plan_failures``)."""
+        if self._mongo is not None and self._mongo.available:
+            return self._mongo.all_failures()
+        return []
+
+    def _sync_failure_milvus(self, query: str, timestamp_ns: int) -> None:
+        """Embed the bare query text and upsert a ``kind="plan_failure"`` row.
+
+        The vector is the original question text only — no RTDL description —
+        and the doc_id is sha1(query), matching the successful-plan key space.
+        """
+        if self._milvus is None or not self._milvus.available:
+            return
+        if self._embedder is None:
+            return
+        q = (query or "").strip()
+        if not q:
+            return
+        try:
+            vec = self._embedder.encode(q)
+        except Exception as e:  # noqa: BLE001
+            log.warning("ptdl_store: embed for failure %r failed: %s", q, e)
+            return
+        if not vec:
+            return
+        self._milvus.upsert(
+            self._doc_id(q),
+            vec,
+            kind="plan_failure",
+            node_type="",
+            timestamp=int(timestamp_ns or 0),
+        )
+
     def rebuild_milvus(self) -> int:
         """Re-upsert every plan into Milvus (on_init rebuild from Mongo)."""
         if self._milvus is None or not self._milvus.available:

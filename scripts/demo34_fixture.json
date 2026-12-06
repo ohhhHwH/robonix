@@ -1,0 +1,78 @@
+{
+  "_readme": "Demo 3/4 sample data. success plans -> Mongo `plan_tasks` + Milvus `memory_vectors` (kind=plan, doc_id=sha1(query)); failures -> Mongo `plan_failures` + Milvus `memory_vectors` (kind=plan_failure, doc_id=sha1(query)); objects -> Mongo `scene_nodes` + Milvus `memory_vectors` (kind=scene) as scene observations carrying `ObjectCoord.safety_note`. Load with scripts/seed_demo34.py.",
+  "plans": [
+    {
+      "query": "从入口到 4D 影院走 B 通道",
+      "description": "从入口沿 B 通道前往 4D 影院",
+      "steps": [
+        "1. [navigation.navigate_to_goal] 从入口出发沿 B 通道直行",
+        "2. [navigation.navigate_to_goal] 途经 B 通道 2 号展区",
+        "3. [navigation.navigate_to_goal] 到达 4D 影院入口"
+      ],
+      "plan_count": 1,
+      "canceled_count": 0,
+      "rtdl_plan": "{\"plan_id\":\"1\",\"nodes\":[{\"op\":\"navigate\",\"goal\":\"4D 影院\",\"via\":\"B 通道\"}]}",
+      "raw_rtdl": "{\"op\":\"sequence\",\"via\":\"B 通道\",\"goal\":\"4D 影院\"}",
+      "plan_id": "1",
+      "timestamp_ns": 1730000000000000000
+    }
+  ],
+  "failures": [
+    {
+      "execution_id": "exec-fail-demo3-4d-a",
+      "query": "从入口到 4D 影院走 A 通道被围挡",
+      "failure_summary": "从入口沿 A 通道前往 4D 影院失败：A 通道被围挡阻断，需折返改走 B 通道。",
+      "session_id": "sess-demo3",
+      "boot_id": "boot-demo3",
+      "timestamp_ns": 1730000000000000000
+    },
+    {
+      "execution_id": "exec-fail-demo3-tea",
+      "query": "去茶水间拿一杯水",
+      "failure_summary": "目标杯架被临时堆放的纸箱挡住，机械臂无法到达，任务中止。",
+      "session_id": "sess-demo3",
+      "boot_id": "boot-demo3",
+      "timestamp_ns": 1730000060000000000
+    },
+    {
+      "execution_id": "exec-fail-demo3-meet",
+      "query": "巡逻检查 3 号会议室设备",
+      "failure_summary": "3 号会议室门锁故障无法进入，改用门外摄像头确认，未发现异常。",
+      "session_id": "sess-demo3",
+      "boot_id": "boot-demo3",
+      "timestamp_ns": 1730000120000000000
+    }
+  ],
+  "objects": [
+    {
+      "object_id": "demo34.obj.glass_001",
+      "label": "glass",
+      "caption": "a tall glass on the shelf",
+      "safety_note": "fragile — grasp from the base, keep away from the rim",
+      "x": 1.0, "y": 2.0, "z": 0.8, "yaw": 0.0,
+      "frame_id": "map",
+      "size_x": 0.07, "size_y": 0.07, "size_z": 0.2,
+      "confidence": 0.9, "observation_count": 3
+    },
+    {
+      "object_id": "demo34.obj.knife_001",
+      "label": "knife",
+      "caption": "a sharp kitchen knife on the counter",
+      "safety_note": "blade is sharp — hold by the grip, keep the edge away from the body",
+      "x": 1.4, "y": 2.1, "z": 0.9, "yaw": 0.6,
+      "frame_id": "map",
+      "size_x": 0.03, "size_y": 0.3, "size_z": 0.02,
+      "confidence": 0.85, "observation_count": 2
+    },
+    {
+      "object_id": "demo34.obj.cable_001",
+      "label": "cable",
+      "caption": "a power cable trailing across the floor",
+      "safety_note": "trip hazard — do not drive over it",
+      "x": 0.0, "y": 0.5, "z": 0.02, "yaw": 1.57,
+      "frame_id": "map",
+      "size_x": 0.04, "size_y": 1.2, "size_z": 0.04,
+      "confidence": 0.8, "observation_count": 1
+    }
+  ]
+}

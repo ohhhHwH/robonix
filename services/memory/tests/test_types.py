@@ -32,6 +32,20 @@ class TestObjectCoord:
         assert o2.label == "red cup"
         assert o2.x == 1.0 and o2.y == 2.0 and o2.z == 3.0
 
+    def test_safety_note_defaults_empty(self):
+        o = ObjectCoord(obj_id="a", label="cup")
+        assert o.safety_note == ""
+
+    def test_safety_note_roundtrip(self):
+        o = ObjectCoord(obj_id="a", label="knife", safety_note="blade is sharp")
+        o2 = ObjectCoord.from_dict(o.to_dict())
+        assert o2.safety_note == "blade is sharp"
+
+    def test_old_record_without_safety_note_reads_empty(self):
+        # A legacy dict (pre-safety_note) deserializes with safety_note == "".
+        o = ObjectCoord.from_dict({"obj_id": "a", "label": "cup", "x": 1.0})
+        assert o.safety_note == ""
+
 
 class TestSpatialContext:
     def test_empty(self):

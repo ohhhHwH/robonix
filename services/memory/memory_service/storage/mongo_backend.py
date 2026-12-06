@@ -316,6 +316,91 @@ class MongoBackend:
         if col is not None:
             col.delete_many({})
 
+    # ── plan_failures ─────────────────────────────────────────────────
+    # Failed plans are the negative examples of plan memory: they store only
+    # the query + a human/VLM-authored failure summary (no RTDL tree), keyed
+    # by ``_id`` = execution_id.  Their Milvus vector is keyed on sha1(query)
+    # — the same key space as successful ``plan_tasks`` — so a similarity
+    # search resolves both and the retrieval layer tells them apart by kind.
+
+    @staticmethod
+    def _failure_key(query: str) -> str:
+        """sha1(query) — the Milvus doc_id a failure vector is indexed under."""
+        return hashlib.sha1((query or "").strip().encode("utf-8")).hexdigest()
+
+    def save_failure(
+        self,
+        execution_id: str,
+        query: str,
+        failure_summary: str,
+        session_id: str = "",
+        boot_id: str = "",
+        timestamp_ns: int = 0,
+    ) -> bool:
+        """Idempotent upsert of a failed-plan record keyed on ``execution_id``.
+
+        Re-writing the same ``execution_id`` replaces the row (dedup); the
+        ``query``/``failure_summary`` are the only content — no RTDL tree is
+        stored for a failure.  Returns False when Mongo is unavailable.
+        """
+        col = self._col("plan_failures")
+        if col is None:
+            return False
+        doc = {
+            "_id": str(execution_id),
+            "execution_id": str(execution_id),
+            "query": (query or "").strip(),
+            "failure_summary": failure_summary or "",
+            "session_id": session_id or "",
+            "boot_id": boot_id or "",
+            "timestamp_ns": int(timestamp_ns or 0),
+        }
+        col.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        return True
+
+    def get_failure_by_query(self, query: str) -> Optional[Dict[str, Any]]:
+        """Return the failure record whose ``query`` matches, or None."""
+        col = self._col("plan_failures")
+        if col is None:
+            return None
+        doc = col.find_one({"query": (query or "").strip()})
+        if doc:
+            doc = {k: v for k, v in doc.items() if k != "_id"}
+        return doc
+
+    def get_failure_by_key(self, key: str) -> Optional[Dict[str, Any]]:
+        """Resolve a Milvus doc_id (sha1(query)) back to its failure record."""
+        col = self._col("plan_failures")
+        if col is None:
+            return None
+        target = str(key)
+        for doc in col.find({}, {"_id": 0}):
+            if self._failure_key(doc.get("query", "")) == target:
+                return doc
+        return None
+
+    def all_failures(self) -> List[Dict[str, Any]]:
+        col = self._col("plan_failures")
+        if col is None:
+            return []
+        return [
+            {k: v for k, v in d.items() if k != "_id"} for d in col.find({})
+        ]
+
+    def delete_failure(self, execution_id: str) -> None:
+        col = self._col("plan_failures")
+        if col is not None:
+            col.delete_one({"_id": str(execution_id)})
+
+    def count_failures(self) -> int:
+        col = self._col("plan_failures")
+        return col.count_documents({}) if col is not None else 0
+
+    def clear_failures(self) -> None:
+        col = self._col("plan_failures")
+        if col is not None:
+            col.delete_many({})
+
     # ── lifecycle ─────────────────────────────────────────────────────
 
     def close(self) -> None:

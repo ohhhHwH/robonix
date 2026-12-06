@@ -260,14 +260,52 @@ class GraphStore:
         self._sync_milvus_upsert(node)
         return node_id
 
+    @_locked
+    def set_object_safety_note(self, obj_id: str, safety_note: str) -> int:
+        """Set (or clear, when empty) the safety note on an object.
+
+        ``safety_note`` is a stable property of the object key
+        (``ObjectCoord.obj_id``), so every observation node that carries that
+        object gets the same note.  Returns the number of nodes updated.
+        The cached vector is invalidated and re-synced because the safety note
+        is part of ``_scene_embed_text``.
+        """
+        note = (safety_note or "").strip()
+        changed: List[MemoryNode] = []
+        for node in self._nodes.values():
+            if node.spatial_data is None:
+                continue
+            touched = False
+            for coord in node.spatial_data.objects:
+                if coord.obj_id == obj_id and coord.safety_note != note:
+                    coord.safety_note = note
+                    touched = True
+            if touched:
+                node.embedding = []  # stale — safety note joins the embed text
+                changed.append(node)
+        if not changed:
+            return 0
+        self._persist()
+        for node in changed:
+            self._sync_milvus_upsert(node)
+        return len(changed)
+
     def _scene_embed_text(self, node: MemoryNode) -> str:
         """Chinese embed text for a scene node (design doc 补充：双路径 embedding).
 
         The VLM writes ``summary_en``; translate it to Chinese so the scene
         vector matches the Chinese queries it is ranked against. Degrades to
         English when the translator is absent or not loaded.
+
+        Object safety notes (``ObjectCoord.safety_note``) are folded into the
+        source text so safety descriptions are searchable by the vector route.
         """
         text = (node.summary_en or node.summary or "").strip()
+        if node.spatial_data is not None:
+            notes = [o.safety_note for o in node.spatial_data.objects
+                     if o.safety_note]
+            if notes:
+                text = f"{text} {' '.join(notes)}".strip()
         if self._translator is not None and text:
             return self._translator.translate(text).strip() or text
         return text

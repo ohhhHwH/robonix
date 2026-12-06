@@ -65,6 +65,7 @@ class ObjectCoord:
     z: float = 0.0
     label_zh: str = ""              # bilingual label (dataset spec); fallback = label
     label_en: str = ""              # bilingual label (dataset spec); fallback = label
+    safety_note: str = ""           # 物体安全描述（空 = 无安全描述）；Demo 4
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -75,6 +76,7 @@ class ObjectCoord:
         label = valid.get("label", "")
         valid.setdefault("label_zh", label)
         valid.setdefault("label_en", label)
+        # 旧记录无 safety_note 字段 → 走 dataclass 默认值（空字符串）。
         return cls(**valid)
 
 

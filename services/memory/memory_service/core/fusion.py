@@ -337,6 +337,12 @@ class FusedSearch:
         if domain in ("plan", "all"):
             hits.extend(self._milvus.search(qvec, top_k=overfetch, kind="plan",
                                             time_range=time_range))
+            # Failed plans live in the same vector index, keyed identically
+            # (sha1(query)); the kind marker is what tells them apart on
+            # resolve.
+            hits.extend(self._milvus.search(qvec, top_k=overfetch,
+                                            kind="plan_failure",
+                                            time_range=time_range))
         hits.sort(key=lambda h: h.get("score", 0.0), reverse=True)
         # keep the best (highest) raw similarity per doc — Milvus returns a
         # similarity score for BGE-M3, so higher is more similar.
@@ -464,4 +470,9 @@ class FusedSearch:
                 return {"kind": "plan",
                         "timestamp": int(plan.get("timestamp_ns") or 0),
                         "payload": plan}
+            failure = self._ptdl.get_failure_by_key(doc_id)
+            if failure is not None:
+                return {"kind": "plan_failure",
+                        "timestamp": int(failure.get("timestamp_ns") or 0),
+                        "payload": failure}
         return None

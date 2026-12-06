@@ -179,8 +179,10 @@ def _reset_memory_state() -> None:
     # PTDL deletion (explicit /reset) also clears plan vectors + Mongo plans.
     if _milvus is not None:
         _milvus.clear_kind("plan")
+        _milvus.clear_kind("plan_failure")
     if _mongo is not None:
         _mongo.clear_plans()
+        _mongo.clear_failures()
 
     images_dir = str(Path(__file__).resolve().parent.parent / "data" / "images")
     if os.path.isdir(images_dir):
@@ -390,6 +392,15 @@ if _MCP_AVAILABLE:
         """Render a nanosecond timestamp as local wall-clock time."""
         return datetime.fromtimestamp(ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
 
+    def _safety_notes(payload: dict) -> list:
+        """Distinct non-empty safety notes on a node's objects (Demo 4)."""
+        notes: list = []
+        for o in (payload.get("spatial_data") or {}).get("objects", []):
+            note = (o.get("safety_note") or "").strip()
+            if note and note not in notes:
+                notes.append(note)
+        return notes
+
     def _compact_mem_search_text(result: dict) -> str:
         """Render a mem_search result as a short plain-text block for Pilot.
 
@@ -405,8 +416,13 @@ if _MCP_AVAILABLE:
             payload = r.get(kind) or {}
             if kind == "plan":
                 summary = payload.get("query", "")
+            elif kind == "plan_failure":
+                summary = payload.get("failure_summary", "")
             else:
                 summary = payload.get("summary_zh") or payload.get("summary", "")
+                notes = _safety_notes(payload)
+                if notes:
+                    summary = f"{summary} [safety: {'; '.join(notes)}]"
             lines.append(f"score {r.get('score')} "
                          f"time {_std_time(r.get('timestamp', 0))} "
                          f"summary {summary}")
@@ -863,6 +879,44 @@ if _MCP_AVAILABLE:
                  obj_id, len(hist))
         return _json_ok({"obj_id": obj_id, "count": len(hist), "history": hist})
 
+    @_memory_svc.mcp("robonix/service/memory/set_object_safety_note")
+    async def _mcp_set_object_safety_note(msg: String) -> String:
+        """Set (or clear) the safety description of an object in memory (Demo 4).
+
+        ``safety_note`` is a stable property of ``obj_id`` (``ObjectCoord.obj_id``).
+        It is stored on every observation node that carries that object, folds
+        into the object's vector embedding, and is returned by ``mem_search`` /
+        scene retrieval.  Pass an empty ``safety_note`` to clear it.
+
+        Request JSON:
+        {
+          "obj_id":       "demo34.obj.knife_001",   // required — stable object key
+          "safety_note":  "blade is sharp — hold by the grip"  // empty = clear
+        }
+
+        Response JSON:
+        {"obj_id": "demo34.obj.knife_001", "safety_note": "…", "updated_nodes": 2}
+        On error: {"error": "<description>"}
+        """
+        req_dict = _parse_json(msg.data, ctx="set_object_safety_note")
+        if req_dict is None:
+            return _json_error("Invalid JSON", ctx="set_object_safety_note")
+
+        obj_id = (req_dict.get("obj_id") or "").strip()
+        if not obj_id:
+            return _json_error("Missing required field: obj_id",
+                              ctx="set_object_safety_note")
+
+        safety_note = str(req_dict.get("safety_note") or "").strip()
+        updated = _graph.set_object_safety_note(obj_id, safety_note)
+        log.info("API set_object_safety_note: obj_id=%r note=%r → %d node(s)",
+                 obj_id, safety_note, updated)
+        return _json_ok({
+            "obj_id": obj_id,
+            "safety_note": safety_note,
+            "updated_nodes": updated,
+        })
+
     @_memory_svc.mcp("robonix/service/memory/mem_remember")
     async def _mcp_mem_remember(msg: String) -> String:
         """Unified write tool (design §6.5) — dispatch on ``type``.
@@ -1043,10 +1097,12 @@ if _MCP_AVAILABLE:
                 image_paths.extend(node.image_refs or [])
                 ctx = node.summary or ""
                 # Fold in object positions so "where is X" is answerable from
-                # memory context too, not only from the camera frame.
+                # memory context too, not only from the camera frame.  Safety
+                # notes ride along so the VLM answer can mention them.
                 if node.spatial_data and node.spatial_data.objects:
                     objs = ", ".join(
                         f"{o.label}@{o.x:.1f},{o.y:.1f},{o.z:.1f}"
+                        + (f" (safety: {o.safety_note})" if o.safety_note else "")
                         for o in node.spatial_data.objects)
                     ctx = f"{ctx} [{objs}]" if ctx else objs
                 contexts.append(ctx)

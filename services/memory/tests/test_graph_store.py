@@ -3,7 +3,7 @@
 import sys, os, tempfile, shutil
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from memory_service.core.types import MemoryNode, NodeType, LogRecord, TagSet, SpatialContext
+from memory_service.core.types import MemoryNode, NodeType, LogRecord, TagSet, SpatialContext, ObjectCoord
 from memory_service.storage.graph_store import GraphStore
 
 
@@ -233,11 +233,60 @@ class TestPromote:
         assert self.store.promote_to_long_term(nid) is None
 
 
+class TestSafetyNote:
+    def setup_method(self):
+        self.tmp = tempfile.mkdtemp()
+        self.store = GraphStore(data_dir=self.tmp)
+
+    def teardown_method(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _add_object(self, obj_id, label, note=""):
+        coord = ObjectCoord(obj_id=obj_id, label=label, x=0.0, y=0.0, z=0.0,
+                            safety_note=note)
+        spatial = SpatialContext(objects=[coord], origin="map")
+        return self.store.add_node(MemoryNode(summary=label, spatial_data=spatial))
+
+    def test_set_then_clear(self):
+        nid = self._add_object("obj.knife", "knife")
+        assert self.store.set_object_safety_note("obj.knife", "blade is sharp") == 1
+        assert self.store.get_node(nid).spatial_data.objects[0].safety_note == "blade is sharp"
+        # empty note clears it
+        assert self.store.set_object_safety_note("obj.knife", "") == 1
+        assert self.store.get_node(nid).spatial_data.objects[0].safety_note == ""
+
+    def test_unknown_object_returns_zero(self):
+        assert self.store.set_object_safety_note("obj.none", "x") == 0
+
+    def test_same_value_is_noop(self):
+        nid = self._add_object("obj.knife", "knife", note="sharp")
+        assert self.store.set_object_safety_note("obj.knife", "sharp") == 0
+        assert self.store.get_node(nid).spatial_data.objects[0].safety_note == "sharp"
+
+    def test_updates_all_observations_of_object(self):
+        nid1 = self._add_object("obj.knife", "knife")
+        nid2 = self._add_object("obj.knife", "knife")
+        assert self.store.set_object_safety_note("obj.knife", "sharp") == 2
+        assert self.store.get_node(nid1).spatial_data.objects[0].safety_note == "sharp"
+        assert self.store.get_node(nid2).spatial_data.objects[0].safety_note == "sharp"
+
+    def test_embed_text_includes_safety_note(self):
+        nid = self._add_object("obj.knife", "knife", note="blade is sharp")
+        text = self.store._scene_embed_text(self.store.get_node(nid))
+        assert "blade is sharp" in text
+
+    def test_embed_text_without_safety_note(self):
+        nid = self._add_object("obj.knife", "knife")
+        text = self.store._scene_embed_text(self.store.get_node(nid))
+        assert "blade is sharp" not in text
+
+
 # ── Runner ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import traceback
-    tests = [TestNodeCRUD(), TestNodeListing(), TestEdges(), TestPersistence(), TestPromote()]
+    tests = [TestNodeCRUD(), TestNodeListing(), TestEdges(), TestPersistence(),
+             TestPromote(), TestSafetyNote()]
     passed = failed = 0
     for obj in tests:
         cls_name = type(obj).__name__

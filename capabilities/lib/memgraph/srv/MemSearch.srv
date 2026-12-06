@@ -1,0 +1,5 @@
+# robonix/service/memory/mem_search accepts a JSON object with a required query.
+string data
+---
+# Ranked results as text, or a JSON object describing a request error.
+string data

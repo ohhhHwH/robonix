@@ -39,6 +39,9 @@ class FakePtdl:
     def get_by_query_key(self, key):
         return self._plans.get(key)
 
+    def get_by_execution_id(self, execution_id):
+        return self._plans.get(execution_id)
+
 
 class TestNodeRoutes:
     def setup_method(self):
@@ -144,7 +147,9 @@ class TestPlanRoute:
         assert res["results"] == []
 
     def test_plan_doc_id_is_stable_sha1(self):
-        assert FakePtdl._key("去厨房") == FusedSearch._plan_doc_id("去厨房")
+        # Legacy records (no execution_id) keep the synthesized sha1(query) key.
+        from memory_service.core.fusion import _plan_doc_id
+        assert FakePtdl._key("去厨房") == _plan_doc_id({"query": "去厨房"})
 
 
 class TestSceneObjectRetrieval:

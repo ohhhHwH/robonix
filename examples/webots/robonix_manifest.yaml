@@ -183,6 +183,21 @@ service:
       yaw_tolerance_rad: 0.35
       observation_timeout_s: 5.0
 
+  # task_verifier — task-level (goal) verification: one last frame + one VLM
+  # call gates whether a task's plan set is committed to memory. Enabled here;
+  # the terminal VLM is the local Qwen3-VL-4B-Instruct (llama.cpp :31872),
+  # not deepseek (text-only, cannot judge the last frame).
+  - name: task_verifier
+    path: ${ROBONIX_SOURCE_PATH}/services/verifiers/task_verifier
+    config:
+      task_verification_enabled: true
+      camera_provider_id: tiago_camera
+      vlm:
+        base_url: http://127.0.0.1:31872/v1
+        api_key: local
+        model: Qwen3-VL-4B-Instruct
+      timeout_s: 120
+
   # nav2_wrapper_rbnx IS the navigation service for this deploy.
   #
   # Wraps a standard Nav2 stack. Discovers its inputs through atlas — /map

@@ -3291,6 +3291,7 @@ dependencies = [
  "robonix-atlas",
  "robonix-codegen",
  "robonix-scribe",
+ "robonix-task-verification",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3316,6 +3317,7 @@ dependencies = [
  "robonix-chronos-clock",
  "robonix-codegen",
  "robonix-scribe",
+ "robonix-task-verification",
  "serde",
  "serde_json",
  "tempfile",
@@ -3419,6 +3421,15 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "robonix-task-verification"
+version = "1.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -514,6 +514,7 @@ pub fn save_plan(
     tree_count: usize,
     canceled_count: usize,
     plan_id: Option<String>,
+    session_id: Option<String>,
 ) {
     tokio::spawn(async move {
         let _ = std::fs::OpenOptions::new()
@@ -548,6 +549,7 @@ pub fn save_plan(
             "rtdl_plan": rtdl_plan,
             "raw_rtdl": raw_rtdl,
             "plan_id": plan_id,
+            "session_id": session_id,
         });
         let payload_str = serde_json::to_string(&payload).unwrap_or_default();
         let args_json = serde_json::json!({ "data": payload_str }).to_string();

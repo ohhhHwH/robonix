@@ -251,6 +251,18 @@ _compact_pipe = CompactPipeline(_graph)
 from .storage.ptdl_store import get_ptdl_store as _get_ptdl_store  # noqa: E402
 _ptdl = _get_ptdl_store(mongo=_mongo, milvus=_milvus, embedder=_bge)
 
+# ── 2b. Verdict poller ───────────────────────────────────────────────
+# Consumes task-verification results/ into the plan gate (stage → commit).
+# No-op when verification is disabled (handoff root unresolved).
+#
+# NOTE: the poller pins the module-level `_ptdl` singleton.  `_reset_memory_state`
+# rebuilds that singleton, so a `/reset` while a verdict poller is running would
+# leave the poller applying to the stale instance.  The two do not coexist in
+# practice (task verification runs under a long-lived `rbnx boot`, `/reset` is a
+# recording-session convenience), so this is intentionally not reconciled.
+from .core.verdict_poller import start_verdict_poller as _start_verdict_poller  # noqa: E402
+_verdict_poller_stop = _start_verdict_poller(_ptdl)
+
 # ── 2c. Scene Hook HTTP server ───────────────────────────────────────
 # Must start at module level — rbnx boot calls robonix_api.Service.run()
 # directly, bypassing main().  The server listens for raw JSON POSTs
@@ -641,7 +653,8 @@ if _MCP_AVAILABLE:
           "canceled_count": 0,                             // optional — canceled tree count
           "rtdl_plan":     "{...}",                        // optional — full Plan AST JSON sent to Executor
           "raw_rtdl":      "{...}",                        // optional — raw LLM RTDL JSON before expansion
-          "plan_id":       "1"                             // optional — per-round id; the child key in the query→sub-plans tree
+          "plan_id":       "1",                            // optional — per-round id; the child key in the query→sub-plans tree
+          "session_id":    "<session uuid>"                // optional — conversation thread; used to match the plan to its goal verdict
         }
 
         Response JSON: {"ok": true, "message": "Plan saved: \"去厨房拿可乐\" (3 steps)"}
@@ -658,12 +671,36 @@ if _MCP_AVAILABLE:
         if not query:
             return _json_error("Missing required field: query", ctx="ptdl_remember")
 
+        session_id = (req_dict.get("session_id") or "").strip()
+        plan_id = req_dict.get("plan_id")
         steps = req_dict.get("steps")
         if not steps or not isinstance(steps, list):
             steps = []
 
         from .storage.ptdl_store import get_ptdl_store
+        from .core import handoff
         ptdl = get_ptdl_store()
+
+        # When task verification is enabled, plans are staged until the goal
+        # verdict arrives (apply_verdict); with a session_id + plan_id the
+        # staged plan can be matched to its execution.  Without verification
+        # (or identity) the legacy immediate-commit path is preserved.
+        if handoff.enabled() and session_id and plan_id:
+            ptdl.stage(
+                session_id=session_id,
+                plan_id=str(plan_id),
+                query=query,
+                description=req_dict.get("description", ""),
+                steps=steps,
+                rtdl_plan=req_dict.get("rtdl_plan"),
+                raw_rtdl=req_dict.get("raw_rtdl"),
+                canceled_count=int(req_dict.get("canceled_count", 0)),
+            )
+            log.info("API ptdl_remember: staged \"%s\" (sid=%s pid=%s, %d steps)",
+                     query, session_id, plan_id, len(steps))
+            return _json_ok({"ok": True, "staged": True,
+                             "message": f"Plan staged: \"{query}\" ({len(steps)} steps)"})
+
         ptdl.add(
             query=query,
             description=req_dict.get("description", ""),
@@ -672,7 +709,7 @@ if _MCP_AVAILABLE:
             canceled_count=int(req_dict.get("canceled_count", 0)),
             rtdl_plan=req_dict.get("rtdl_plan"),
             raw_rtdl=req_dict.get("raw_rtdl"),
-            plan_id=req_dict.get("plan_id"),
+            plan_id=plan_id,
         )
         log.info("API ptdl_remember: \"%s\" (%d steps)", query, len(steps))
         return _json_ok({"ok": True, "message": f"Plan saved: \"{query}\" ({len(steps)} steps)"})

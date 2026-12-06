@@ -1899,6 +1899,28 @@ pub async fn execute(
     // verifies it against /proc before signalling a PGID, preventing stale
     // state from killing an unrelated process after PID reuse.
     unsafe { std::env::set_var("RBNX_BOOT_ID", &boot_id) };
+    // Resolve the manifest directory once and hand it to every child — native
+    // system binaries (Liaison/Executor) and package processes alike — so they
+    // all share the same handoff root. The package spawn path below also sets
+    // it explicitly; this covers the native Rust binaries.
+    unsafe { std::env::set_var("RBNX_INVOCATION_CWD", &manifest_dir) };
+    // The task-verification deployment switch lives in `service[].config` as an
+    // explicit boolean, not in the instance name: a rename must not break it.
+    // Always set the env var — off as well as on — so a stale parent-env "1"
+    // cannot leak into a deployment that disabled the feature.
+    let task_verification_enabled = deploy.service.iter().any(|entry| {
+        entry
+            .config
+            .get("task_verification_enabled")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(false)
+    });
+    unsafe {
+        std::env::set_var(
+            "ROBONIX_TASK_VERIFICATION_ENABLED",
+            if task_verification_enabled { "1" } else { "0" },
+        );
+    }
     let boot_start_time_ticks = robonix_cli::launch::proc_start_time_ticks(std::process::id());
     let started_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

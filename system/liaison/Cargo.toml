@@ -33,6 +33,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 robonix-scribe.workspace = true
+robonix-task-verification = { path = "../task-verification" }
 uuid.workspace = true
 futures = "0.3"
 whoami = "1.5"

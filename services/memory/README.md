@@ -13,6 +13,8 @@ namespace — Pilot discovers both backends and the LLM chooses between them.
 |---|---|
 | `robonix/service/memory/remember`       | Write a MemoryNode (tag → vector → graph) |
 | `robonix/service/memory/hybrid_search` | Tag filter → BM25+Embedding hybrid → causal filter |
+| `robonix/service/memory/mem_search` | Search stored observations and plans. Pass a JSON query in `data` and read the ranked results from the response's `data` field. |
+| `robonix/service/memory/ptdl_remember` | Save a planning round or finalize its summary. Send the original `query` and plan fields as JSON in `data`. |
 | `robonix/service/memory/promote`       | Promote short-term → long-term nodes |
 
 ## Architecture

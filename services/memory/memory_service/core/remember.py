@@ -267,6 +267,7 @@ class RememberPipeline:
         if kv.get("task_type") == "plan":
             try:
                 from ..storage.ptdl_store import get_ptdl_store
+                from . import handoff
                 ptdl = get_ptdl_store()
                 steps_list = [
                     s.strip()
@@ -275,14 +276,28 @@ class RememberPipeline:
                 ]
                 plan_count = int(kv.get("plan_count", "1"))
                 canceled_count = int(kv.get("canceled_count", "0"))
-                ptdl.add(
-                    query=kv.get("plan_query", log_record.msg),
-                    description=kv.get("plan_description", ""),
-                    steps=steps_list,
-                    plan_count=plan_count,
-                    canceled_count=canceled_count,
-                )
                 plan_query = kv.get("plan_query", log_record.msg)
+                description = kv.get("plan_description", "")
+                # Same gate as ptdl_remember: stage when verification is on and
+                # the request carries the identity a verdict can match, so this
+                # path cannot bypass the memory write gate.
+                if handoff.enabled() and request.session_id and request.plan_id:
+                    ptdl.stage(
+                        session_id=request.session_id,
+                        plan_id=request.plan_id,
+                        query=plan_query,
+                        description=description,
+                        steps=steps_list,
+                        canceled_count=canceled_count,
+                    )
+                else:
+                    ptdl.add(
+                        query=plan_query,
+                        description=description,
+                        steps=steps_list,
+                        plan_count=plan_count,
+                        canceled_count=canceled_count,
+                    )
                 log.info("remember: plan → ptdl_store only: \"%s\" (%d steps)",
                          plan_query, len(steps_list))
                 return RememberResponse(

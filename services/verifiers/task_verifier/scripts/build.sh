@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MulanPSL-2.0
+set -eo pipefail
+export UV_INDEX_URL="${UV_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+PKG="${RBNX_PACKAGE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+cd "$PKG"
+VENV="$PKG/rbnx-build/venv"
+source "/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
+set -u
+mkdir -p rbnx-build/data
+uv venv --python /usr/bin/python3 --system-site-packages --allow-existing "$VENV"
+VIRTUAL_ENV="$VENV" uv sync --active --no-managed-python
+# Codegen must use this checkout, independently of the user's global rbnx setup.
+mkdir -p rbnx-build/cli
+ROOT="$(cd "$PKG/../../.." && pwd)"
+printf 'package_storage_path: "%s/rbnx-build/packages"\nrobonix_source_path: "%s"\n' "$PKG" "$ROOT" > rbnx-build/cli/config.yaml
+ROBONIX_HOME="$PKG/rbnx-build/cli" RBNX_CODEGEN_PYTHON="$VENV/bin/python" PATH="$VENV/bin:$PATH" rbnx codegen -p "$PKG" --mcp
+# task_verifier imports vlm_verifier (camera + vlm config) for reuse.
+VLM_VERIFIER="$ROOT/services/verifiers/vlm_verifier"
+PYTHONPATH="$PKG/rbnx-build/codegen/proto_gen:$PKG/rbnx-build/codegen/robonix_mcp_types:$VLM_VERIFIER:${PYTHONPATH:-}" \
+  "$VENV/bin/python" -c 'import rclpy, PIL; import vlm_verifier.camera, vlm_verifier.vlm; import task_verifier.service'

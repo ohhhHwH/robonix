@@ -51,6 +51,7 @@ Common configuration:
 - `--vlm-model` / `ROBONIX_VLM_MODEL`: VLM model name.
 - `--vlm-reasoning-effort` / `ROBONIX_VLM_REASONING_EFFORT`: optional reasoning effort sent to the model API.
 - `--vlm-context-window-tokens` / `ROBONIX_VLM_CONTEXT_WINDOW_TOKENS`: optional operator override for the deployed model's total context capacity.
+- `--vlm-max-tokens` / `ROBONIX_VLM_MAX_TOKENS`: optional maximum completion tokens sent as the request's `max_tokens`. Reasoning models (e.g. DeepSeek) spend that budget on `reasoning_content` before emitting `content`, so a too-small provider default can leave the final answer empty; set this high enough (3000+) for such models.
 - `--vlm-format` / `ROBONIX_VLM_FORMAT`: API dialect. Only `openai` is currently supported.
 - `--config` / `ROBONIX_CONFIG_PATH`: optional YAML config file.
 - `ROBONIX_LLM_CATALOG`: optional model-catalog path. A complete `vlm` block always wins; if `vlm.model` names a catalog id, the endpoint and key come from that entry; with no `vlm` block Pilot resolves by `ROBONIX_LLM_FEATURES`.

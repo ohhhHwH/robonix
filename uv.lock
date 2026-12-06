@@ -35,6 +35,7 @@ members = [
     "robonix-system-scene",
     "robonix-system-speech",
     "robonix-system-voiceprint",
+    "robonix-task-verifier",
     "robonix-vlm-verifier",
 ]
 
@@ -3690,6 +3691,7 @@ dependencies = [
     { name = "protobuf" },
     { name = "pyyaml" },
     { name = "robonix-api" },
+    { name = "sentencepiece" },
     { name = "uvicorn" },
 ]
 
@@ -3704,6 +3706,7 @@ requires-dist = [
     { name = "protobuf", specifier = "==6.33.6" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "robonix-api", editable = "pylib/robonix-api" },
+    { name = "sentencepiece", specifier = ">=0.2" },
     { name = "uvicorn" },
 ]
 
@@ -3889,6 +3892,25 @@ requires-dist = [
     { name = "robonix-api", editable = "pylib/robonix-api" },
     { name = "sherpa-onnx", specifier = "==1.13.4" },
     { name = "soundfile", specifier = ">=0.12" },
+]
+
+[[package]]
+name = "robonix-task-verifier"
+version = "1.1.0"
+source = { virtual = "services/verifiers/task_verifier" }
+dependencies = [
+    { name = "grpcio-tools" },
+    { name = "httpx" },
+    { name = "pillow" },
+    { name = "robonix-api" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "grpcio-tools" },
+    { name = "httpx" },
+    { name = "pillow", specifier = ">=10" },
+    { name = "robonix-api", editable = "pylib/robonix-api" },
 ]
 
 [[package]]

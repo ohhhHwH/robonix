@@ -31,7 +31,26 @@ only needs `rbnx`, Docker, and an X11 display.
 
 ## Bring-up
 
-Two terminals only:
+Start `office.wbt`, Robonix and the Pilot web client from the repository root:
+
+```bash
+./examples/webots/start_office.sh
+```
+
+Run `rbnx setup` once from this checkout so Atlas loads its contracts. Set
+`VLM_API_KEY` in the shell or in `~/.config/robonix/office.env` before
+starting. The launcher reads this optional shell file and preserves existing
+Memory data by default. It waits for live odometry, RGB and lidar before
+starting Robonix. Open `http://127.0.0.1:7860/` and connect to Atlas on
+`127.0.0.1:50051` once boot completes. Install `robonix-client` on `PATH` or
+in a sibling `robonix-client/.venv`.
+
+Use `./examples/webots/start_office.sh --stack-only` for Webots and Robonix
+alone. Run `./examples/webots/start_pilot_web.sh` to attach the web client
+to that deployment. Ctrl-C stops the foreground launcher and its Robonix and
+web processes. Run `./examples/webots/sim/stop.sh` to stop the simulator.
+
+To start the simulator and Robonix manually in separate terminals:
 
 ```bash
 # T1 — sim (Ctrl-C stops):

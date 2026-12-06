@@ -1,0 +1,13 @@
+manifestVersion: 1
+package:
+  name: robonix.service.task_verifier
+  version: 0.1.0
+  vendor: robonix
+  description: >-
+    Task-level (goal) verification — captures one last frame, calls the VLM once,
+    and gates whether a task's plan set is committed to memory.
+  tags: [service, verifier, vlm, camera]
+  maintainers: [Robonix]
+  license: MulanPSL-2.0
+build: bash scripts/build.sh
+start: bash scripts/start.sh

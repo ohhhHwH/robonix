@@ -165,6 +165,21 @@ _QUERY_STOP = {
 }
 
 
+def _plan_doc_id(entry: Dict[str, Any]) -> str:
+    """Plan doc_id = execution_id, falling back to sha1(query) for legacy rows.
+
+    Committed plan records are keyed by ``execution_id``; rows written before
+    the execution_id key (or by callers without a real execution) carry only
+    ``query`` and use its synthesized sha1.  Keeping the fallback here lets the
+    keyword/vector routes address either shape.
+    """
+    import hashlib
+    eid = entry.get("execution_id")
+    if eid:
+        return str(eid)
+    return hashlib.sha1((entry.get("query") or "").strip().encode("utf-8")).hexdigest()
+
+
 def _query_object_tokens(query: str) -> List[str]:
     """Candidate object labels carried verbatim in a query.
 
@@ -360,9 +375,9 @@ class FusedSearch:
             # plan_entries is the domain/time-prefiltered set; the store's own
             # search() scans every entry, so restrict to it or a time filter
             # would leak out-of-window plans back into the ranking.
-            allowed = {self._plan_doc_id(e.get("query", "")) for e in plan_entries}
+            allowed = {_plan_doc_id(e) for e in plan_entries}
             for entry in self._ptdl.search(query, top_k=overfetch):
-                key = self._plan_doc_id(entry.get("query", ""))
+                key = _plan_doc_id(entry)
                 if key and key in allowed:
                     ranking.append(key)
         return ranking
@@ -440,11 +455,6 @@ class FusedSearch:
 
     # ── resolve ────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _plan_doc_id(query: str) -> str:
-        import hashlib
-        return hashlib.sha1((query or "").strip().encode("utf-8")).hexdigest()
-
     def _resolve(self, doc_id: str) -> Optional[Dict[str, Any]]:
         if doc_id.isdigit() and self._graph is not None:
             node = self._graph.get_node(int(doc_id))
@@ -459,7 +469,7 @@ class FusedSearch:
             return {"kind": kind, "timestamp": node.timestamp, "payload": d}
 
         if self._ptdl is not None:
-            plan = self._ptdl.get_by_query_key(doc_id)
+            plan = self._ptdl.get_by_execution_id(doc_id)
             if plan is not None:
                 return {"kind": "plan",
                         "timestamp": int(plan.get("timestamp_ns") or 0),

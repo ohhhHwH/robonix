@@ -1,0 +1,10 @@
+[contract]
+id          = "robonix/service/memory/ptdl_remember"
+version     = "1"
+kind        = "service"
+idl         = "memgraph/srv/PtdlRemember.srv"
+description = "Save an RTDL planning round or its final summary for the user's question."
+llm_callable = false
+
+[mode]
+type = "rpc"

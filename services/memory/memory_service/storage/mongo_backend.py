@@ -5,9 +5,10 @@ single source of truth (design doc §3).  Milvus is a derived index that
 references back here by ``doc_id``.
 
 Collections:
-  scene_nodes   — one doc per MemoryNode, ``_id`` == node_id, images Binary[]
-  causal_edges  — directed edges (denormalised for child/parent queries)
-  plan_tasks    — one doc per saved RTDL plan tree, ``_id`` == sha1(query)
+  scene_nodes    — one doc per MemoryNode, ``_id`` == node_id, images Binary[]
+  causal_edges   — directed edges (denormalised for child/parent queries)
+  plan_tasks     — one doc per committed RTDL plan tree, ``_id`` == execution_id
+  plan_failures  — one doc per failed task, ``_id`` == execution_id (no replay)
 
 Graceful degradation: when ``pymongo`` is absent or ``mongod`` is unreachable,
 ``available`` is False and every method is a no-op, so callers fall back to
@@ -264,48 +265,100 @@ class MongoBackend:
 
     # ── plan_tasks ────────────────────────────────────────────────────
 
+    # Failure records live in their own collection so they never enter
+    # ``all_plans()`` / ``list_all()`` and therefore never replay.  Collection
+    # name is a new-state name pending confirmation; see the stage-3 report.
+    FAILURE_COLLECTION = "plan_failures"
+
     @staticmethod
     def _plan_key(query: str) -> str:
+        """Synthesized execution_id for legacy docs: sha1(query).
+
+        Real execution_ids are UUIDs, so this hex digest never collides with
+        them; it is used only to backfill old plan_tasks rows that predate the
+        execution_id key."""
         return hashlib.sha1((query or "").strip().encode("utf-8")).hexdigest()
+
+    def _ensure_plan_index(self, col) -> None:
+        """Best-effort secondary index on ``query`` for text lookups."""
+        try:
+            col.create_index([("query", 1)], name="query_1")
+        except Exception:  # noqa: BLE001 — index is a convenience, not load-bearing
+            pass
 
     def upsert_plan(self, entry: Dict[str, Any]) -> None:
         col = self._col("plan_tasks")
         if col is None:
             return
         doc = dict(entry)
-        doc["_id"] = self._plan_key(entry.get("query", ""))
-        col.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        execution_id = doc.get("execution_id") or self._plan_key(
+            doc.get("query", "")
+        )
+        doc["_id"] = execution_id
+        doc["execution_id"] = execution_id
+        col.replace_one({"_id": execution_id}, doc, upsert=True)
+        self._ensure_plan_index(col)
 
-    def get_plan(self, query: str) -> Optional[Dict[str, Any]]:
+    def get_plan_by_execution_id(self, execution_id: str) -> Optional[Dict[str, Any]]:
         col = self._col("plan_tasks")
         if col is None:
             return None
-        doc = col.find_one({"_id": self._plan_key(query)})
+        doc = col.find_one({"_id": str(execution_id)})
         if doc:
             doc = {k: v for k, v in doc.items() if k != "_id"}
         return doc
 
     def get_plan_by_key(self, key: str) -> Optional[Dict[str, Any]]:
-        col = self._col("plan_tasks")
-        if col is None:
-            return None
-        doc = col.find_one({"_id": str(key)})
-        if doc:
-            doc = {k: v for k, v in doc.items() if k != "_id"}
-        return doc
+        """Backward-compat alias: the old sha1(query) key is now the
+        synthesized execution_id, so this resolves by execution_id."""
+        return self.get_plan_by_execution_id(key)
 
     def all_plans(self) -> List[Dict[str, Any]]:
         col = self._col("plan_tasks")
         if col is None:
             return []
-        return [
-            {k: v for k, v in d.items() if k != "_id"} for d in col.find({})
-        ]
+        out: List[Dict[str, Any]] = []
+        for d in col.find({}):
+            doc = {k: v for k, v in d.items() if k != "_id"}
+            if not doc.get("execution_id"):
+                # One-time backfill: synthesize execution_id = existing sha1
+                # (the old ``_id``).  Only the field is added; the doc is kept.
+                doc["execution_id"] = str(d["_id"])
+                col.update_one(
+                    {"_id": d["_id"]},
+                    {"$set": {"execution_id": doc["execution_id"]}},
+                )
+            out.append(doc)
+        return out
+
+    def save_failure(
+        self,
+        execution_id: str,
+        *,
+        session_id: str = "",
+        boot_id: str = "",
+        query: str = "",
+        failure_summary: str = "",
+        timestamp_ns: int = 0,
+    ) -> None:
+        col = self._col(self.FAILURE_COLLECTION)
+        if col is None:
+            return
+        doc = {
+            "_id": execution_id,
+            "execution_id": execution_id,
+            "session_id": session_id,
+            "boot_id": boot_id,
+            "query": query,
+            "failure_summary": failure_summary,
+            "timestamp_ns": int(timestamp_ns or 0),
+        }
+        col.replace_one({"_id": execution_id}, doc, upsert=True)
 
     def delete_plan(self, query: str) -> None:
         col = self._col("plan_tasks")
         if col is not None:
-            col.delete_one({"_id": self._plan_key(query)})
+            col.delete_many({"query": query})
 
     def count_plans(self) -> int:
         col = self._col("plan_tasks")
@@ -315,6 +368,9 @@ class MongoBackend:
         col = self._col("plan_tasks")
         if col is not None:
             col.delete_many({})
+        fcol = self._col(self.FAILURE_COLLECTION)
+        if fcol is not None:
+            fcol.delete_many({})
 
     # ── lifecycle ─────────────────────────────────────────────────────
 

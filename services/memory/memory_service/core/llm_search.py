@@ -101,6 +101,7 @@ def _format_node(node: MemoryNode) -> str:
     lines = [
         f"  Node {node.node_id}:",
         f"    summary: \"{node.summary}\"",
+        f"    type: {node.node_type.value}",
     ]
     if tags:
         lines.append(f"    scene: {tags.scene_type or '?'}")

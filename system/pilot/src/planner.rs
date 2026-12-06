@@ -466,6 +466,7 @@ impl PlanMemory {
         plan_id: &str,
         any_failed: bool,
         canceled: bool,
+        session_id: &str,
     ) {
         let Some((graph, target)) = self
             .executor_graph
@@ -499,6 +500,7 @@ impl PlanMemory {
             1,
             if canceled { 1 } else { 0 },
             Some(plan_id.to_string()),
+            Some(session_id.to_string()),
         );
     }
 }
@@ -591,7 +593,7 @@ async fn handle_interrupt(
             // the stored `TreeMeta` (steps, plan AST, raw RTDL) and the tree is
             // gone after `remove` below.
             if let Some(tree) = forest.trees.get(&plan_id) {
-                memory.save_completed_tree(tree, &plan_id, any_failed, canceled);
+                memory.save_completed_tree(tree, &plan_id, any_failed, canceled, session_id);
             }
             forest.trees.remove(&plan_id);
             let requested_cancellation = forest.kill_pending.remove(&plan_id);

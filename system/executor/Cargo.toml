@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 robonix-scribe.workspace = true
+robonix-task-verification = { path = "../task-verification" }
 uuid.workspace = true
 robonix-atlas = { path = "../atlas" }
 

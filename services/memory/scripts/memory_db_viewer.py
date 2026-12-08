@@ -53,9 +53,11 @@ except Exception:  # pragma: no cover - bson ships with pymongo
 
 MILVUS_COLLECTION = "memory_vectors"
 NODE_FIELDS = ["_id", "node_type", "summary", "summary_zh", "timestamp",
-               "image_count", "weight", "causal_chain"]
+               "image_count", "weight", "causal_chain", "spatial_data"]
 PLAN_FIELDS = ["_id", "query", "description", "plan_count", "canceled_count",
                "timestamp_ns"]
+FAILURE_FIELDS = ["_id", "query", "failure_summary", "session_id", "boot_id",
+                  "timestamp_ns"]
 
 
 # ── data readers ─────────────────────────────────────────────────────────
@@ -78,6 +80,8 @@ def read_mongo(uri: str) -> dict:
         edges = list(db.causal_edges.find().sort("_id", 1))
         plans = list(db.plan_tasks.find(
             {}, {f: 1 for f in PLAN_FIELDS}).sort("timestamp_ns", -1))
+        failures = list(db.plan_failures.find(
+            {}, {f: 1 for f in FAILURE_FIELDS}).sort("timestamp_ns", -1))
         return {
             "available": True,
             "db": _db_name(uri),
@@ -85,10 +89,12 @@ def read_mongo(uri: str) -> dict:
                 "scene_nodes": len(nodes),
                 "causal_edges": len(edges),
                 "plan_tasks": len(plans),
+                "plan_failures": len(failures),
             },
             "scene_nodes": nodes,
             "causal_edges": edges,
             "plan_tasks": plans,
+            "plan_failures": failures,
         }
     except Exception as e:  # mongod down, etc.
         return {"available": False, "error": f"{type(e).__name__}: {e}"}
@@ -341,7 +347,7 @@ _PAGE = r"""<!doctype html>
 <div id="banners"></div>
 <section><h2>MongoDB · scene_nodes <span class="cnt" id="c-nodes"></span></h2>
   <div class="scroll"><table><thead><tr>
-    <th>_id</th><th>node_type</th><th>summary</th><th>summary_zh</th>
+    <th>_id</th><th>node_type</th><th>summary</th><th>safety_note</th>
     <th>imgs</th><th>weight</th><th>causal_chain</th>
   </tr></thead><tbody id="t-nodes"></tbody></table></div>
 </section>
@@ -354,6 +360,11 @@ _PAGE = r"""<!doctype html>
   <div class="scroll"><table><thead><tr>
     <th>_id</th><th>query</th><th>plan_count</th><th>canceled</th>
   </tr></thead><tbody id="t-plans"></tbody></table></div>
+</section>
+<section><h2>MongoDB · plan_failures <span class="cnt" id="c-fails"></span></h2>
+  <div class="scroll"><table><thead><tr>
+    <th>_id</th><th>query</th><th>failure_summary</th><th>session_id</th><th>boot_id</th>
+  </tr></thead><tbody id="t-fails"></tbody></table></div>
 </section>
 <section><h2>Milvus · memory_vectors <span class="cnt" id="c-milvus"></span></h2>
   <div class="scroll"><table><thead><tr>
@@ -371,10 +382,17 @@ function fill(id, rows, mapper) {
   const tb = document.getElementById(id);
   tb.innerHTML = rows.map(mapper).join('');
 }
+function safetyNotes(n) {
+  const objs = (n.spatial_data && n.spatial_data.objects) || [];
+  return objs
+    .filter(o => o && (o.safety_note || '').trim())
+    .map(o => `${esc(o.label || o.obj_id || '')}: ${esc(o.safety_note)}`)
+    .join('; ');
+}
 function nodeRow(n) {
   return `<tr><td class="mono">${esc(n._id)}</td><td>${esc(n.node_type)}</td>` +
     `<td>${esc((n.summary||'').slice(0,60))}</td>` +
-    `<td>${esc((n.summary_zh||'').slice(0,40))}</td>` +
+    `<td>${esc(safetyNotes(n))}</td>` +
     `<td>${esc(n.image_count ?? 0)}</td><td>${esc(n.weight ?? '')}</td>` +
     `<td class="mono">${esc(JSON.stringify(n.causal_chain ?? []))}</td></tr>`;
 }
@@ -386,6 +404,13 @@ function planRow(p) {
   return `<tr><td class="mono">${esc(String(p._id).slice(0,12))}</td>` +
     `<td>${esc((p.query||'').slice(0,80))}</td>` +
     `<td>${esc(p.plan_count ?? '')}</td><td>${esc(p.canceled_count ?? 0)}</td></tr>`;
+}
+function failureRow(f) {
+  return `<tr><td class="mono">${esc(String(f._id))}</td>` +
+    `<td>${esc((f.query||'').slice(0,80))}</td>` +
+    `<td>${esc((f.failure_summary||'').slice(0,120))}</td>` +
+    `<td class="mono">${esc(f.session_id || '')}</td>` +
+    `<td class="mono">${esc(f.boot_id || '')}</td></tr>`;
 }
 function milvusRow(m) {
   return `<tr><td class="mono">${esc(m.doc_id)}</td><td>${esc(m.kind)}</td>` +
@@ -406,9 +431,11 @@ async function refresh() {
       document.getElementById('c-nodes').textContent = '· ' + d.mongo.counts.scene_nodes;
       document.getElementById('c-edges').textContent = '· ' + d.mongo.counts.causal_edges;
       document.getElementById('c-plans').textContent = '· ' + d.mongo.counts.plan_tasks;
+      document.getElementById('c-fails').textContent = '· ' + (d.mongo.counts.plan_failures || 0);
       fill('t-nodes', d.mongo.scene_nodes, nodeRow);
       fill('t-edges', d.mongo.causal_edges, edgeRow);
       fill('t-plans', d.mongo.plan_tasks, planRow);
+      fill('t-fails', d.mongo.plan_failures || [], failureRow);
     }
     if (d.milvus && d.milvus.available) {
       document.getElementById('c-milvus').textContent = '· ' + d.milvus.count;

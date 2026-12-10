@@ -79,6 +79,7 @@ from .core.retrieve import RetrievePipeline  # noqa: E402
 from .core.compact import CompactPipeline  # noqa: E402
 from .core import llm_search, observe  # noqa: E402
 from .core.fusion import FusedSearch  # noqa: E402
+from .core.verification import GoalVerification, capture_frame  # noqa: E402
 
 
 def _validate_model_config() -> None:
@@ -99,7 +100,7 @@ MEMORY_DIR = str(
     Path(os.environ.get("AGENT_MEMORY_DIR", _DEFAULT_MEMORY_DIR))
     .resolve()
 )
-IMAGES_DIR = str(Path(__file__).resolve().parent.parent / "data" / "images")
+IMAGES_DIR = os.getenv("MEMGRAPH_IMAGE_DIR", str(Path(__file__).resolve().parent.parent / "data" / "images"))
 
 # ── 2a. Clean slate: wipe ephemeral data on every boot ────────────────
 # The observation graph is ephemeral per session — delete the prior graph
@@ -133,6 +134,8 @@ def _clean_slate() -> None:
     if os.path.isdir(images_dir):
         count = 0
         for entry in os.listdir(images_dir):
+            if entry == "plans":
+                continue
             entry_path = os.path.join(images_dir, entry)
             try:
                 if os.path.isdir(entry_path):
@@ -166,25 +169,15 @@ def _reset_memory_state() -> None:
     if os.path.exists(graph_json):
         os.remove(graph_json)
 
-    ptdl_json = os.path.join(MEMORY_DIR, "ptdl_store.json")
-    if os.path.exists(ptdl_json):
-        os.remove(ptdl_json)
-    try:
-        from .storage import ptdl_store as _ps
-        _ps._ptdl_store_reset()
-        # Re-create the singleton wired to the shared backends.
-        _ps.get_ptdl_store(mongo=_mongo, milvus=_milvus, embedder=_bge)
-    except Exception:
-        pass
+    _ptdl.clear()
     # PTDL deletion (explicit /reset) also clears plan vectors + Mongo plans.
     if _milvus is not None:
         _milvus.clear_kind("plan")
         _milvus.clear_kind("plan_failure")
     if _mongo is not None:
-        _mongo.clear_plans()
         _mongo.clear_failures()
 
-    images_dir = str(Path(__file__).resolve().parent.parent / "data" / "images")
+    images_dir = IMAGES_DIR
     if os.path.isdir(images_dir):
         count = 0
         for entry in os.listdir(images_dir):
@@ -241,7 +234,7 @@ _tags = TagIndex()
 _vectors = VectorStore(alpha=0.3, embedding_enabled=_ENABLE_EMBEDDING,
                        embedder=_bge if _ENABLE_EMBEDDING else None)
 _timeline = ObjectTimeline()
-_images = ImageStore(mongo=_mongo)
+_images = ImageStore(image_root=IMAGES_DIR, mongo=_mongo)
 _remember_pipe = RememberPipeline(_graph, _tags, _vectors, _images,
                                   object_timeline=_timeline,
                                   translator=_translator)
@@ -251,7 +244,8 @@ _compact_pipe = CompactPipeline(_graph)
 # Eagerly create the PTDL singleton wired to Mongo/Milvus so plan vectors
 # join vector_search; later get_ptdl_store() calls return this instance.
 from .storage.ptdl_store import get_ptdl_store as _get_ptdl_store  # noqa: E402
-_ptdl = _get_ptdl_store(mongo=_mongo, milvus=_milvus, embedder=_bge)
+_ptdl = _get_ptdl_store(path=os.path.join(MEMORY_DIR, "ptdl_store.json"),
+                        mongo=_mongo, milvus=_milvus, embedder=_bge)
 
 # ── 2c. Scene Hook HTTP server ───────────────────────────────────────
 # Must start at module level — rbnx boot calls robonix_api.Service.run()
@@ -372,6 +366,7 @@ except ImportError:
 
 if _MCP_AVAILABLE:
     _memory_svc = Service(id="memgraph", namespace="robonix/service/memory")
+    _verification = GoalVerification(_ptdl, _images, lambda: capture_frame(_memory_svc.id))
     _indices_initialized = False
 
     # ── JSON response helpers ──────────────────────────────────────────
@@ -397,8 +392,10 @@ if _MCP_AVAILABLE:
         notes: list = []
         for o in (payload.get("spatial_data") or {}).get("objects", []):
             note = (o.get("safety_note") or "").strip()
-            if note and note not in notes:
-                notes.append(note)
+            if note:
+                item = f"{o.get('label', '')} ({o.get('obj_id', '')}): {note}"
+                if item not in notes:
+                    notes.append(item)
         return notes
 
     def _compact_mem_search_text(result: dict) -> str:
@@ -416,10 +413,17 @@ if _MCP_AVAILABLE:
             payload = r.get(kind) or {}
             if kind == "plan":
                 summary = payload.get("query", "")
+                if payload.get("goal_status"):
+                    summary += f" [{payload['goal_status']}] {payload.get('goal_reason', '')}"
             elif kind == "plan_failure":
                 summary = payload.get("failure_summary", "")
             else:
                 summary = payload.get("summary_zh") or payload.get("summary", "")
+                if kind == "scene":
+                    objects = (payload.get("spatial_data") or {}).get("objects", [])
+                    labels = [f"{o['label']} ({o['obj_id']})" for o in objects if o.get("obj_id")]
+                    if labels:
+                        summary += " [" + ", ".join(labels) + "]"
                 notes = _safety_notes(payload)
                 if notes:
                     summary = f"{summary} [safety: {'; '.join(notes)}]"
@@ -639,28 +643,10 @@ if _MCP_AVAILABLE:
 
     @_memory_svc.mcp("robonix/service/memory/ptdl_remember")
     async def _mcp_ptdl_remember(msg: String) -> String:
-        """Save a successful RTDL plan to the standalone plan store (ptdl_store.json).
-
-        Plans are stored INDEPENDENTLY of the CKG memory graph — they survive
-        graph clean_start wipes and do not participate in graph search/compact.
-
-        Request JSON schema:
-        {
-          "query":       "去厨房拿可乐",                 // required — user's original request
-          "description": "navigate→grasp→return",         // optional — plan summary
-          "steps": [                                      // required — ordered plan steps
-            "1. [nav] navigate to kitchen",
-            "2. [gripper] grasp cola",
-            "3. [nav] return"
-          ],
-          "plan_count":    1,                              // optional — number of RTDL trees
-          "canceled_count": 0,                             // optional — canceled tree count
-          "rtdl_plan":     "{...}",                        // optional — full Plan AST JSON sent to Executor
-          "raw_rtdl":      "{...}",                        // optional — raw LLM RTDL JSON before expansion
-          "plan_id":       "1"                             // optional — per-round id; the child key in the query→sub-plans tree
-        }
-
-        Response JSON: {"ok": true, "message": "Plan saved: \"去厨房拿可乐\" (3 steps)"}
+        """Save RTDL planning rounds. Supply session_id, task_id, the original query
+        and ordered plans. Include final_text only when the task closes to capture
+        the current frame and queue verification. The response includes execution_id.
+        Legacy callers may still supply query, description, steps and plan_id.
         """
         if _DISABLE_PLAN_MEMORY:
             log.info("API ptdl_remember: skipped (plan memory disabled)")
@@ -670,10 +656,32 @@ if _MCP_AVAILABLE:
         if req_dict is None:
             return _json_error("Invalid JSON", ctx="ptdl_remember")
 
-        query = (req_dict.get("query") or "").strip()
-        if not query:
+        query = req_dict.get("query")
+        if not isinstance(query, str) or not query.strip():
             return _json_error("Missing required field: query", ctx="ptdl_remember")
 
+        if "task_id" in req_dict or "final_text" in req_dict:
+            session, task = req_dict.get("session_id"), req_dict.get("task_id")
+            plans = req_dict.get("plans")
+            if not all(isinstance(s, str) and s.strip() for s in (session, task)):
+                return _json_error("Expected session_id and task_id", ctx="ptdl_remember")
+            if not isinstance(plans, list) or not plans or not all(
+                isinstance(p, dict) and isinstance(p.get("plan_id"), str) and p["plan_id"]
+                and isinstance(p.get("rtdl_plan"), str) and p["rtdl_plan"]
+                and isinstance(p.get("description", ""), str) for p in plans
+            ):
+                return _json_error("Expected ordered RTDL plan records", ctx="ptdl_remember")
+            if "final_text" in req_dict:
+                if not isinstance(req_dict["final_text"], str):
+                    return _json_error("Expected final_text string", ctx="ptdl_remember")
+                key = await asyncio.to_thread(_verification.save, session, task, query, plans,
+                                              req_dict["final_text"])
+            else:
+                record = await asyncio.to_thread(_ptdl.record_execution, session, task, query, plans)
+                key = record["execution_id"]
+            return _json_ok({"ok": True, "execution_id": key})
+
+        query = query.strip()
         steps = req_dict.get("steps")
         if not steps or not isinstance(steps, list):
             steps = []
@@ -738,7 +746,7 @@ if _MCP_AVAILABLE:
 
         from .storage.ptdl_store import get_ptdl_store
         ptdl = get_ptdl_store()
-        plans = ptdl.search(query=query, top_k=top_k)
+        plans = ptdl.search(query=query, top_k=top_k, replay_only=req_dict.get("replay_only") is True)
         log.info("API ptdl_retrieve: \"%s\" → %d plans", query[:80], len(plans))
         return _json_ok({"plans": plans})
 
@@ -820,6 +828,7 @@ if _MCP_AVAILABLE:
                 "timestamp_ns": int(e.get("timestamp_ns") or 0),
                 "plan_count": int(e.get("plan_count") or 0),
                 "canceled_count": int(e.get("canceled_count") or 0),
+                **{k: e[k] for k in ("execution_id", "verification_pending", "goal_status", "goal_reason") if k in e},
             }
             for e in entries
         ]
@@ -902,13 +911,15 @@ if _MCP_AVAILABLE:
         if req_dict is None:
             return _json_error("Invalid JSON", ctx="set_object_safety_note")
 
-        obj_id = (req_dict.get("obj_id") or "").strip()
-        if not obj_id:
-            return _json_error("Missing required field: obj_id",
-                              ctx="set_object_safety_note")
+        obj_id = req_dict.get("obj_id")
+        if not isinstance(obj_id, str) or not obj_id.strip():
+            return _json_error("Missing required field: obj_id", ctx="set_object_safety_note")
+        obj_id = obj_id.strip()
 
-        safety_note = str(req_dict.get("safety_note") or "").strip()
-        updated = _graph.set_object_safety_note(obj_id, safety_note)
+        if not isinstance(req_dict.get("safety_note"), str):
+            return _json_error("Expected safety_note string (empty to clear)", ctx="set_object_safety_note")
+        safety_note = req_dict["safety_note"].strip()
+        updated = await asyncio.to_thread(_graph.set_object_safety_note, obj_id, safety_note)
         log.info("API set_object_safety_note: obj_id=%r note=%r → %d node(s)",
                  obj_id, safety_note, updated)
         return _json_ok({
@@ -1055,6 +1066,11 @@ if _MCP_AVAILABLE:
             except (TypeError, ValueError):
                 return _json_error("Invalid time window", ctx="mem_search")
 
+        safety_only = domain == "scene" and req_dict.get("safety_notes_only") is True
+        if safety_only:
+            matched = _graph.matching_safety_notes(query)
+            if matched:
+                return _json_ok({"objects": matched})
         searcher = FusedSearch(
             graph=_graph, tags=_tags, vectors=_vectors,
             milvus=_milvus, ptdl=_ptdl, bge=_bge,
@@ -1069,6 +1085,9 @@ if _MCP_AVAILABLE:
         except Exception as e:
             log.warning("API mem_search failed: %s: %s", type(e).__name__, e)
             return _json_error(f"Search failed: {e}", ctx="mem_search")
+
+        if safety_only:
+            return _json_ok({"objects": _graph.matching_safety_notes(query, result["results"])})
 
         # multi-image VLM answer over the ambiguous ("not much different")
         # hits; fall back to the top few when none are ambiguous.  Defaults to
@@ -1127,6 +1146,8 @@ if _MCP_AVAILABLE:
         _ = cfg
         global _indices_initialized
         _validate_model_config()
+        if not _DISABLE_PLAN_MEMORY:
+            _verification.start()
         log.info("on_init: MEMORY_DIR=%s initialized=%s", MEMORY_DIR, _indices_initialized)
 
         # Idempotent guard: only rebuild indices once per process lifetime.
@@ -1170,6 +1191,12 @@ if _MCP_AVAILABLE:
         except Exception as e:
             log.warning("on_init: index rebuild failed (empty store?): %s: %s",
                         type(e).__name__, e)
+        return Ok()
+
+
+    @_memory_svc.on_shutdown
+    def _on_shutdown():
+        _verification.stop()
         return Ok()
 
 

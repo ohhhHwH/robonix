@@ -16,6 +16,12 @@ def main() -> None:
     catalog = catalog_from_env()
     if catalog is not None:
         allowed = set(Path(__file__).with_name("runtime_env.txt").read_text().split())
+        if sys.argv[1] == "memory_service.service":
+            allowed.update(("MEMGRAPH_IMAGE_DIR", "MEMGRAPH_CAMERA_PROVIDER",
+                            "MEMGRAPH_MONGO_URI", "MEMGRAPH_MILVUS_URI",
+                            "MEMGRAPH_DISABLE_PLAN_MEMORY", "MEM_VLM_BASE_URL", "MEM_VLM_MODEL"))
+            if (env.get("MEM_VLM_BASE_URL") or "").strip():
+                allowed.add("MEM_VLM_API_KEY")
         # A key travels only with the endpoint it belongs to, so one
         # component's credential does not reach another.
         for endpoint, key in (

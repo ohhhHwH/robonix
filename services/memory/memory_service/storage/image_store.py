@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import List, Optional, Set
 
@@ -53,7 +54,7 @@ class ImageStore:
 
     # ── Write ──────────────────────────────────────────────────────────
 
-    def save(self, node_id: int, image_bytes: bytes) -> str:
+    def save(self, node_id: int | str, image_bytes: bytes) -> str:
         """Save one image frame for a node.  Returns the ref (marker or path).
 
         When the per-node image limit (``MAX_IMAGES_PER_NODE``) is
@@ -62,7 +63,7 @@ class ImageStore:
         if self._mongo_ready:
             if self._mongo.image_count(node_id) >= _MAX_IMAGES_PER_NODE:
                 self._mongo.pop_oldest_image(node_id)
-                log.debug("image_store: evicted oldest Mongo frame (node %d at limit %d)",
+                log.debug("image_store: evicted oldest Mongo frame (node %s at limit %d)",
                           node_id, _MAX_IMAGES_PER_NODE)
             count = self._mongo.push_image(node_id, image_bytes)
             if count > 0:
@@ -80,7 +81,7 @@ class ImageStore:
         if len(existing) >= _MAX_IMAGES_PER_NODE:
             oldest = existing[0]  # sorted by name → frame_0001 is oldest
             oldest.unlink(missing_ok=True)
-            log.debug("image_store: evicted %s (node %d at limit %d)",
+            log.debug("image_store: evicted %s (node %s at limit %d)",
                       oldest.name, node_id, _MAX_IMAGES_PER_NODE)
 
         # Find next available sequence number (may reuse evicted slot)
@@ -92,8 +93,12 @@ class ImageStore:
         filename = f"frame_{seq:04d}.jpg"
         filepath = node_dir / filename
 
-        with open(filepath, "wb") as f:
-            f.write(image_bytes)
+        if isinstance(node_id, str):
+            tmp = filepath.with_suffix(".tmp")
+            tmp.write_bytes(image_bytes)
+            tmp.replace(filepath)
+        else:
+            filepath.write_bytes(image_bytes)
 
         rel = str(filepath.relative_to(self._root.parent.parent))
         log.info("image_store: wrote %s (%.1f KB)", rel, len(image_bytes) / 1024)
@@ -119,16 +124,20 @@ class ImageStore:
         return [str(f.relative_to(self._root.parent.parent)) for f in files]
 
     def read_bytes_by_ref(self, ref: str) -> Optional[bytes]:
-        """Resolve a ref (``mongo:{node_id}:{index}``) to raw bytes, or None."""
+        """Read a stored frame by Mongo marker or by its path under the image root."""
         if ref.startswith("mongo:") and self._mongo_ready:
             try:
                 _, nid_str, idx_str = ref.split(":")
-                nid, idx = int(nid_str), int(idx_str)
+                nid = nid_str if re.fullmatch(r"exec-[0-9a-f]{40}", nid_str) else int(nid_str)
+                idx = int(idx_str)
                 imgs = self._mongo.get_images(nid)
                 return imgs[idx] if 0 <= idx < len(imgs) else None
             except (ValueError, IndexError):
                 return None
-        return None
+        path = (self._root.parent.parent / ref).resolve()
+        if not path.is_relative_to(self._root.resolve()) or not path.is_file():
+            return None
+        return path.read_bytes()
 
     def get_node_dir(self, node_id: int) -> str:
         """Return the absolute path to a node's image directory."""
@@ -197,7 +206,11 @@ class ImageStore:
 
     # ── Internal ──────────────────────────────────────────────────────
 
-    def _node_dir(self, node_id: int) -> Path:
+    def _node_dir(self, node_id: int | str) -> Path:
+        if isinstance(node_id, str):
+            if not re.fullmatch(r"exec-[0-9a-f]{40}", node_id):
+                raise ValueError("invalid plan image owner")
+            return self._root / "plans" / node_id
         return self._root / str(node_id)
 
 

@@ -3687,9 +3687,11 @@ dependencies = [
     { name = "httpx" },
     { name = "mcp" },
     { name = "numpy" },
+    { name = "pillow" },
     { name = "protobuf" },
     { name = "pyyaml" },
     { name = "robonix-api" },
+    { name = "sentencepiece" },
     { name = "uvicorn" },
 ]
 
@@ -3701,9 +3703,11 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=1.27,<2" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "pillow", specifier = ">=10" },
     { name = "protobuf", specifier = "==6.33.6" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "robonix-api", editable = "pylib/robonix-api" },
+    { name = "sentencepiece", specifier = ">=0.2" },
     { name = "uvicorn" },
 ]
 

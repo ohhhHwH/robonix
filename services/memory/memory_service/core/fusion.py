@@ -366,9 +366,9 @@ class FusedSearch:
             # plan_entries is the domain/time-prefiltered set; the store's own
             # search() scans every entry, so restrict to it or a time filter
             # would leak out-of-window plans back into the ranking.
-            allowed = {self._plan_doc_id(e.get("query", "")) for e in plan_entries}
+            allowed = {e.get("execution_id") or self._plan_doc_id(e.get("query", "")) for e in plan_entries}
             for entry in self._ptdl.search(query, top_k=overfetch):
-                key = self._plan_doc_id(entry.get("query", ""))
+                key = entry.get("execution_id") or self._plan_doc_id(entry.get("query", ""))
                 if key and key in allowed:
                     ranking.append(key)
         return ranking

@@ -38,7 +38,7 @@ _BINARY_SUBTYPE = 0
 _NODE_PROJECTION = {"images": 0, "frame_ts": 0}
 
 
-def _mongo_image_marker(node_id: int, index: int) -> str:
+def _mongo_image_marker(node_id: int | str, index: int) -> str:
     """Opaque image ref for a node's *index*-th frame stored in Mongo."""
     return f"mongo:{node_id}:{index}"
 
@@ -171,19 +171,22 @@ class MongoBackend:
 
     # ── images (owned by ImageStore, stored on the node doc) ──────────
 
-    def push_image(self, node_id: int, image_bytes: bytes) -> int:
+    def _image_collection(self, node_id: int | str):
+        return self._col("plan_tasks" if isinstance(node_id, str) else "scene_nodes")
+
+    def push_image(self, node_id: int | str, image_bytes: bytes) -> int:
         """Append one RGB frame to a node's ``images`` Binary array.
 
         Returns the new frame count (0 when Mongo is unavailable or the node
         doc does not exist).
         """
-        col = self._col("scene_nodes")
+        col = self._image_collection(node_id)
         if col is None:
             return 0
         import bson
 
         result = col.update_one(
-            {"_id": int(node_id)},
+            {"_id": node_id},
             {"$push": {"images": bson.Binary(image_bytes, subtype=_BINARY_SUBTYPE)},
              "$inc": {"image_count": 1}},
         )
@@ -191,28 +194,28 @@ class MongoBackend:
             return 0
         return self.image_count(node_id)
 
-    def get_images(self, node_id: int) -> List[bytes]:
-        col = self._col("scene_nodes")
+    def get_images(self, node_id: int | str) -> List[bytes]:
+        col = self._image_collection(node_id)
         if col is None:
             return []
-        doc = col.find_one({"_id": int(node_id)}, {"images": 1})
+        doc = col.find_one({"_id": node_id}, {"images": 1})
         return [bytes(b) for b in (doc.get("images") or [])] if doc else []
 
-    def pop_oldest_image(self, node_id: int) -> None:
+    def pop_oldest_image(self, node_id: int | str) -> None:
         """Drop the oldest frame (``images[0]``) for a node."""
-        col = self._col("scene_nodes")
+        col = self._image_collection(node_id)
         if col is None:
             return
         col.update_one(
-            {"_id": int(node_id)},
+            {"_id": node_id},
             {"$pop": {"images": -1}, "$inc": {"image_count": -1}},
         )
 
-    def image_count(self, node_id: int) -> int:
-        col = self._col("scene_nodes")
+    def image_count(self, node_id: int | str) -> int:
+        col = self._image_collection(node_id)
         if col is None:
             return 0
-        doc = col.find_one({"_id": int(node_id)}, {"image_count": 1})
+        doc = col.find_one({"_id": node_id}, {"image_count": 1})
         return int(doc.get("image_count") or 0) if doc else 0
 
     def clear_images(self, node_id: int) -> None:
@@ -273,8 +276,12 @@ class MongoBackend:
         if col is None:
             return
         doc = dict(entry)
-        doc["_id"] = self._plan_key(entry.get("query", ""))
-        col.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        key = entry.get("execution_id") or self._plan_key(entry.get("query", ""))
+        if entry.get("execution_id"):
+            # The frame belongs to this execution and is written by ImageStore.
+            col.update_one({"_id": key}, {"$set": doc}, upsert=True)
+        else:
+            col.replace_one({"_id": key}, doc, upsert=True)
 
     def get_plan(self, query: str) -> Optional[Dict[str, Any]]:
         col = self._col("plan_tasks")
@@ -289,7 +296,7 @@ class MongoBackend:
         col = self._col("plan_tasks")
         if col is None:
             return None
-        doc = col.find_one({"_id": str(key)})
+        doc = col.find_one({"_id": str(key)}, {"images": 0, "image_count": 0})
         if doc:
             doc = {k: v for k, v in doc.items() if k != "_id"}
         return doc
@@ -298,14 +305,12 @@ class MongoBackend:
         col = self._col("plan_tasks")
         if col is None:
             return []
-        return [
-            {k: v for k, v in d.items() if k != "_id"} for d in col.find({})
-        ]
+        return list(col.find({}, {"_id": 0, "images": 0, "image_count": 0}))
 
-    def delete_plan(self, query: str) -> None:
+    def delete_plan(self, query: str, execution_id: str = "") -> None:
         col = self._col("plan_tasks")
         if col is not None:
-            col.delete_one({"_id": self._plan_key(query)})
+            col.delete_one({"_id": execution_id or self._plan_key(query)})
 
     def count_plans(self) -> int:
         col = self._col("plan_tasks")

@@ -449,58 +449,104 @@ struct PlanMemory {
     /// Discovered `robonix/service/memory/ptdl_remember` target, or `None`
     /// when the provider is absent (memory is never load-bearing).
     remember_target: Option<(String, String)>,
-    /// The raw user query for this turn, stored verbatim so a later
-    /// `try_replay` exact match can dispatch the same trees.
-    user_query: String,
 }
 
 impl PlanMemory {
-    /// Persist one finished tree to `ptdl_store.json` via `ptdl_remember`.
-    /// Successful trees are saved immediately so a crash mid-turn cannot lose
-    /// them; failed/canceled trees are saved too so a historically failed step
-    /// still replays through with its run ids. Fire-and-forget: memory is never
-    /// load-bearing.
-    fn save_completed_tree(
-        &self,
-        tree: &TreeMeta,
-        plan_id: &str,
-        any_failed: bool,
-        canceled: bool,
-    ) {
-        let Some((graph, target)) = self
-            .executor_graph
-            .as_ref()
-            .zip(self.remember_target.as_ref())
-        else {
-            return;
-        };
-        if self.user_query.is_empty() || tree.steps.is_empty() {
-            return;
+    fn save(&self, payload: serde_json::Value) {
+        if let (Some(graph), Some(target)) = (&self.executor_graph, &self.remember_target) {
+            memory::save_plan(graph.clone(), target.clone(), payload);
         }
-        let description = if tree.description.is_empty() {
-            format!("plan_id={plan_id}")
-        } else if any_failed || canceled {
-            format!(
-                "{} (FAILED{})",
-                tree.description,
-                if canceled { ",canceled" } else { "" }
-            )
-        } else {
-            tree.description.clone()
-        };
-        memory::save_plan(
-            graph.clone(),
-            target.clone(),
-            self.user_query.clone(),
-            description,
-            tree.steps.clone(),
-            tree.plan_json.clone(),
-            tree.raw_rtdl.clone(),
-            1,
-            if canceled { 1 } else { 0 },
-            Some(plan_id.to_string()),
-        );
     }
+
+    fn final_reply(
+        &self,
+        tasks: &mut TaskTable,
+        session: &str,
+        text: String,
+        updates: &[tasks::TaskUpdate],
+    ) -> PilotStreamBody {
+        // One visible reply may close an earlier task, or several tasks together.
+        let mut owners: Vec<_> = updates
+            .iter()
+            .filter_map(|update| {
+                if matches!(update.status.as_deref(), Some(tasks::DONE | tasks::FAILED))
+                    && let tasks::TaskRef::Id(id) = &update.task
+                {
+                    return Some(id.clone());
+                }
+                None
+            })
+            .collect();
+        if owners.is_empty()
+            && let Some(task) = tasks.latest_message_task()
+        {
+            owners.push(task.id.clone());
+        }
+        if self.remember_target.is_some() {
+            for id in owners {
+                if let Some(payload) = completed_record(tasks, session, &id, &text) {
+                    self.save(payload);
+                    for tree in tasks.trees.iter_mut().filter(|t| t.task == id) {
+                        tree.saved_plan = None;
+                    }
+                }
+            }
+        }
+        PilotStreamBody::FinalText(text)
+    }
+}
+
+fn task_record(
+    tasks: &TaskTable,
+    session: &str,
+    task_id: &str,
+    plans: &[&serde_json::Value],
+) -> Option<serde_json::Value> {
+    let first = tasks.messages.iter().find(|m| m.task == task_id)?;
+    Some(serde_json::json!({
+        "session_id": session, "task_id": task_id, "query": first.text, "plans": plans
+    }))
+}
+
+fn completed_record(
+    tasks: &TaskTable,
+    session: &str,
+    owner: &str,
+    text: &str,
+) -> Option<serde_json::Value> {
+    let task = tasks.tasks.iter().find(|task| task.id == owner)?;
+    if !matches!(task.status.as_str(), tasks::DONE | tasks::FAILED) {
+        return None;
+    }
+    let plans: Vec<_> = tasks
+        .trees
+        .iter()
+        .filter(|tree| tree.task == task.id)
+        .map(|tree| tree.saved_plan.as_ref())
+        .collect::<Option<_>>()?;
+    if plans.is_empty() {
+        return None;
+    }
+    let mut payload = task_record(tasks, session, &task.id, &plans)?;
+    payload["final_text"] = text.into();
+    Some(payload)
+}
+
+fn saved_tree(
+    plan_id: &str,
+    description: &str,
+    steps: &[TreeStep],
+    ast: &str,
+    raw: Option<&str>,
+    state: &str,
+) -> serde_json::Value {
+    let steps: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .map(|(index, s)| format!("{}. [{}] {}", index + 1, s.capability, s.description))
+        .collect();
+    serde_json::json!({"plan_id": plan_id, "description": description, "steps": steps,
+        "rtdl_plan": ast, "raw_rtdl": raw, "status": if state == "succeeded" { "success" } else { state }})
 }
 
 /// Handle one tree interrupt: a leaf's final result goes into
@@ -587,13 +633,7 @@ async fn handle_interrupt(
             replan,
             canceled,
         } => {
-            // Persist the tree before it leaves the forest: `save_plan` reads
-            // the stored `TreeMeta` (steps, plan AST, raw RTDL) and the tree is
-            // gone after `remove` below.
-            if let Some(tree) = forest.trees.get(&plan_id) {
-                memory.save_completed_tree(tree, &plan_id, any_failed, canceled);
-            }
-            forest.trees.remove(&plan_id);
+            let completed = forest.trees.remove(&plan_id);
             let requested_cancellation = forest.kill_pending.remove(&plan_id);
             if requested_cancellation {
                 history.push(Message::user(&format!(
@@ -613,6 +653,24 @@ async fn handle_interrupt(
             } else {
                 "succeeded"
             };
+            if let Some(meta) = completed
+                && let Some(ast) = meta.plan_json.as_deref()
+                && let Some(tree) = tasks.trees.iter_mut().find(|t| t.plan_id == plan_id)
+            {
+                let plan = saved_tree(
+                    &plan_id,
+                    &meta.description,
+                    &meta.steps,
+                    ast,
+                    meta.raw_rtdl.as_deref(),
+                    ended,
+                );
+                tree.saved_plan = Some(plan.clone());
+                let owner = tree.task.clone();
+                if let Some(record) = task_record(tasks, session_id, &owner, &[&plan]) {
+                    memory.save(record);
+                }
+            }
             if let Some(task) = tasks.reap_tree(&plan_id, ended)
                 && let Some(record) = tasks.record(&task)
             {
@@ -948,6 +1006,9 @@ fn plan_to_json(plan: &Plan) -> String {
                 RTDL_SEQUENCE => "sequence",
                 RTDL_PARALLEL => "parallel",
                 RTDL_DO => "do",
+                RTDL_IF => "if",
+                RTDL_REPEAT => "repeat",
+                RTDL_WHILE => "while",
                 _ => "unknown",
             };
             let call = node.call.as_ref().map(|c| {
@@ -964,6 +1025,10 @@ fn plan_to_json(plan: &Plan) -> String {
                 "node_kind": kind,
                 "op_id": node.op_id,
                 "description": node.description,
+                "condition_json": node.condition_json,
+                "bind": node.bind,
+                "repeat_count": node.repeat_count,
+                "max_iterations": node.max_iterations,
                 "children": node.children,
                 "call": call,
             })
@@ -1190,7 +1255,12 @@ async fn run_replay_turn(
     session_id: &str,
     tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
     cancel_rx: &mut watch::Receiver<bool>,
+    tasks: &mut TaskTable,
+    memory: &PlanMemory,
 ) -> bool {
+    let Some(task_id) = tasks.latest_message_task().map(|task| task.id.clone()) else {
+        return false;
+    };
     let _ = tx
         .send(Ok(service::pack(
             session_id,
@@ -1216,7 +1286,22 @@ async fn run_replay_turn(
             if retry_count > 0 {
                 plan.plan_id = Uuid::new_v4().to_string();
             }
+            plan.session_id = session_id.to_owned();
             let bound = bind_replay_run_ids(&mut plan, &run_ids);
+            let description = plan
+                .nodes
+                .get(plan.root_index as usize)
+                .map(|root| root.description.as_str())
+                .unwrap_or_default();
+            tasks.attach_tree(&task_id, &plan.plan_id, description);
+            let mut saved = saved_tree(
+                &plan.plan_id,
+                description,
+                &plan_steps(&plan),
+                &plan_to_json(&plan),
+                None,
+                "failed",
+            );
             info!(
                 "[pilot] replay {}/{}: saved_plan_id={} expected_success={} bound_run_ids={} retry={}",
                 index + 1,
@@ -1281,6 +1366,23 @@ async fn run_replay_turn(
                         }
                     }
                 }
+            }
+
+            let state = match outcome.as_ref() {
+                _ if failed => "canceled",
+                Some((_, _, _, true)) => "canceled",
+                Some((_, _, false, false)) => "succeeded",
+                _ => "failed",
+            };
+            tasks.reap_tree(&runtime_plan_id, state);
+            saved["status"] = if state == "succeeded" {
+                "success"
+            } else {
+                state
+            }
+            .into();
+            if let Some(tree) = tasks.trees.last_mut() {
+                tree.saved_plan = Some(saved);
             }
 
             if failed {
@@ -1359,10 +1461,16 @@ async fn run_replay_turn(
         }
     }
 
+    if let Some(task) = tasks.tasks.iter_mut().find(|t| t.id == task_id) {
+        task.status = if failed { tasks::FAILED } else { tasks::DONE }.into();
+        task.status_reason = final_text.clone();
+    }
+    tasks.answered();
+    send_task_state(tx, session_id, tasks).await;
     let _ = tx
         .send(Ok(service::pack(
             session_id,
-            PilotStreamBody::FinalText(final_text),
+            memory.final_reply(tasks, session_id, final_text, &[]),
         )))
         .await;
     !failed
@@ -1886,6 +1994,11 @@ pub async fn run_turn(
         .find(|(_, cap)| cap.contract_id == "robonix/service/memory/ptdl_remember")
         .map(|(provider_id, cap)| (provider_id.clone(), cap.contract_id.clone()));
 
+    let mut plan_memory = PlanMemory {
+        executor_graph: Some(executor.graph.clone()),
+        remember_target: remember_memory_target,
+    };
+    let can_replay = !tasks.any_open() && !skip_memory_prefetch(&task.text);
     // 1b. Pre-fetch long-term memory
     // Silently dispatches search_memory before the first VLM call so that
     // relevant past context is available from the start of the turn.
@@ -1917,18 +2030,37 @@ pub async fn run_turn(
     // dispatches that plan straight to Executor — no VLM re-planning. This is
     // best-effort: try_replay returns empty for new questions, failed/canceled
     // histories, or a missing memory provider, and we fall through to planning.
-    let replay_plans = if skip_memory_prefetch(&task.text) {
+    let replay_plans = if !can_replay {
         Vec::new()
     } else {
         memory::try_replay(&task.text, executor, search_memory_target).await
     };
-    if !replay_plans.is_empty() {
+    if !replay_plans.is_empty()
+        && memory::object_safety_notes(
+            &task.text,
+            executor,
+            initial_caps
+                .iter()
+                .find(|(_, cap)| cap.contract_id == "robonix/service/memory/mem_search")
+                .map(|(id, cap)| (id.clone(), cap.contract_id.clone())),
+        )
+        .await
+        .is_ok_and(|notes| notes.is_empty())
+    {
         info!(
             "[pilot] direct replay: \"{}\" → saved plan(s), skipping re-planning",
             task.text
         );
-        let replay_succeeded =
-            run_replay_turn(replay_plans, executor, &session_id, tx, &mut term_signal).await;
+        let replay_succeeded = run_replay_turn(
+            replay_plans,
+            executor,
+            &session_id,
+            tx,
+            &mut term_signal,
+            tasks,
+            &plan_memory,
+        )
+        .await;
         let _ = tx
             .send(Ok(service::pack(
                 &session_id,
@@ -1945,14 +2077,6 @@ pub async fn run_turn(
             .await;
         return Ok(());
     }
-
-    // Save finished trees back to memory as they complete, keyed by this turn's
-    // raw user query so a later identical question can replay them.
-    let mut plan_memory = PlanMemory {
-        executor_graph: Some(executor.graph.clone()),
-        remember_target: remember_memory_target.clone(),
-        user_query: task.text.trim().to_string(),
-    };
 
     let max_rounds = max_tool_rounds();
     let mut round: u32 = 0;
@@ -2029,7 +2153,7 @@ pub async fn run_turn(
                     let _ = tx
                         .send(Ok(service::pack(
                             &session_id,
-                            PilotStreamBody::FinalText(last_content.clone()),
+                            plan_memory.final_reply(tasks, &session_id, last_content.clone(), &[]),
                         )))
                         .await;
                     break;
@@ -2101,6 +2225,26 @@ pub async fn run_turn(
             .await
             .map_err(|e| anyhow::anyhow!("atlas capability discovery failed: {e}"))?;
 
+        let scene_target = cap_list
+            .iter()
+            .find(|(_, cap)| cap.contract_id == "robonix/service/memory/mem_search")
+            .map(|(id, cap)| (id.clone(), cap.contract_id.clone()));
+        let scene_query = tasks
+            .messages
+            .iter()
+            .filter(|m| tasks.is_open(&m.task))
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let safety_notes = if scene_query.is_empty() || skip_memory_prefetch(&scene_query) {
+            String::new()
+        } else {
+            memory::object_safety_notes(&scene_query, executor, scene_target).await.unwrap_or_else(|err| {
+                warn!("[pilot] scene safety notes unavailable: {err}");
+                "Object safety notes could not be read this round. Check scene memory before handling an object that needs special care.".into()
+            })
+        };
+
         let embodiment_block =
             crate::soma_context::fetch_runtime_prompt_block(atlas, consumer_id).await;
         let environment_block = state_context::collect(executor, atlas, &cap_list).await;
@@ -2144,6 +2288,7 @@ pub async fn run_turn(
             executor_active_block.as_str(),
             embodiment_block.as_str(),
             environment_block.as_str(),
+            safety_notes.as_str(),
             tasks.board().as_str(),
         ]
         .iter()
@@ -2188,6 +2333,7 @@ pub async fn run_turn(
             ("executor_state", executor_active_block.as_str()),
             ("embodiment_live", embodiment_block.as_str()),
             ("environment_live", environment_block.as_str()),
+            ("object_safety_notes", safety_notes.as_str()),
         ];
         let runtime_context = render_context_sections(&live_sections);
         if requests >= max_rounds {
@@ -2195,7 +2341,7 @@ pub async fn run_turn(
             let _ = tx
                 .send(Ok(service::pack(
                     &session_id,
-                    PilotStreamBody::FinalText(last_content.clone()),
+                    plan_memory.final_reply(tasks, &session_id, last_content.clone(), &[]),
                 )))
                 .await;
             break;
@@ -2579,7 +2725,7 @@ pub async fn run_turn(
                 let _ = tx
                     .send(Ok(service::pack(
                         &session_id,
-                        PilotStreamBody::FinalText(reply),
+                        plan_memory.final_reply(tasks, &session_id, reply, &task_fields.updates),
                     )))
                     .await;
                 break;
@@ -2590,7 +2736,12 @@ pub async fn run_turn(
             // relevant plan result before producing FinalText.
             if !assistant_content.trim().is_empty() {
                 let body = if task_done {
-                    PilotStreamBody::FinalText(assistant_content.clone())
+                    plan_memory.final_reply(
+                        tasks,
+                        &session_id,
+                        assistant_content.clone(),
+                        &task_fields.updates,
+                    )
                 } else {
                     PilotStreamBody::TextChunk(assistant_content.clone())
                 };
@@ -2638,7 +2789,7 @@ pub async fn run_turn(
             let _ = tx
                 .send(Ok(service::pack(
                     &session_id,
-                    PilotStreamBody::FinalText(last_content.clone()),
+                    plan_memory.final_reply(tasks, &session_id, last_content.clone(), &[]),
                 )))
                 .await;
             break;
@@ -3876,6 +4027,39 @@ mod tests {
         assert_eq!(
             invalid_cancel_target(&["5".into()], &forest, &requested),
             None
+        );
+    }
+
+    #[test]
+    fn completed_record_pairs_the_exact_reply_with_its_dispatched_trees() {
+        let mut tasks = TaskTable::default();
+        tasks.receive(" Put the glass on the tray. ");
+        let owner = tasks.latest_message_task().unwrap().id.clone();
+        tasks.attach_tree(&owner, "10", "pick");
+        tasks.attach_tree(&owner, "2", "place");
+        tasks.receive("The blue tray.");
+        tasks.trees[1].saved_plan = Some(json!({"plan_id":"2"}));
+        assert!(super::completed_record(&tasks, "session", &owner, "Which tray?").is_none());
+        tasks.tasks[0].status = super::tasks::DONE.into();
+        assert!(super::completed_record(&tasks, "session", &owner, "Still running").is_none());
+        tasks.trees[0].saved_plan = Some(json!({"plan_id":"10"}));
+        let record = super::completed_record(&tasks, "session", &owner, " Done. ").unwrap();
+        assert_eq!(
+            record,
+            json!({
+                "session_id":"session","task_id":owner,"query":" Put the glass on the tray. ",
+                "final_text":" Done. ","plans":[{"plan_id":"10"},{"plan_id":"2"}]
+            })
+        );
+        tasks.receive("Another task");
+        assert!(
+            super::completed_record(
+                &tasks,
+                "session",
+                &tasks.latest_message_task().unwrap().id,
+                "A different answer"
+            )
+            .is_none()
         );
     }
 

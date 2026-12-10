@@ -15,6 +15,9 @@ package:
 build: bash scripts/build.sh
 
 start: |
+  if [ -f "/opt/ros/${ROS_DISTRO:-humble}/setup.bash" ]; then
+    source "/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
+  fi
   export PYTHONPATH="$(pwd)/rbnx-build/codegen/proto_gen:$(pwd)/rbnx-build/codegen/robonix_mcp_types:${PYTHONPATH:-}"
   export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
   mkdir -p rbnx-build/data
@@ -34,4 +37,12 @@ capabilities:
   - name: robonix/service/memory/hybrid_search
     transport: mcp
   - name: robonix/service/memory/promote
+    transport: mcp
+  - name: robonix/service/memory/ptdl_remember
+    transport: mcp
+  - name: robonix/service/memory/ptdl_retrieve
+    transport: mcp
+  - name: robonix/service/memory/mem_search
+    transport: mcp
+  - name: robonix/service/memory/set_object_safety_note
     transport: mcp

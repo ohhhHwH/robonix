@@ -275,6 +275,24 @@ class TestSafetyNote:
         text = self.store._scene_embed_text(self.store.get_node(nid))
         assert "blade is sharp" in text
 
+    def test_notes_follow_object_id_across_updates_restart_and_clear(self):
+        first = self._add_object("cup-1", "glass")
+        other = self._add_object("cup-10", "glass")
+        assert self.store.set_object_safety_note("cup-1", "support the base") == 1
+        assert self.store.set_object_safety_note("cup-1", "support the base") == 0
+        self.store = GraphStore(data_dir=self.tmp)
+        new = self._add_object("cup-1", "glass")
+        assert self.store.get_node(new).spatial_data.objects[0].safety_note == "support the base"
+        assert self.store.get_node(other).spatial_data.objects[0].safety_note == ""
+        assert self.store.matching_safety_notes("move glass cup-10") == []
+        assert self.store.matching_safety_notes("move glass cup-1") == [
+            {"obj_id": "cup-1", "label": "glass", "safety_note": "support the base"}]
+        assert self.store.set_object_safety_note("cup-1", "use both hands") == 2
+        assert self.store.set_object_safety_note("cup-1", "") == 2
+        assert self.store.get_node(first).spatial_data.objects[0].safety_note == ""
+        replayed = self._add_object("cup-1", "glass", note="old note")
+        assert self.store.get_node(replayed).spatial_data.objects[0].safety_note == ""
+
     def test_embed_text_without_safety_note(self):
         nid = self._add_object("obj.knife", "knife")
         text = self.store._scene_embed_text(self.store.get_node(nid))

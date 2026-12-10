@@ -1,48 +1,8 @@
-"""PTDL Store — standalone JSON file for successful RTDL plans.
+"""Ordered RTDL trees and final evidence for each Pilot task execution.
 
-Separate from the main graph_store.json so that:
-  - Plan history survives graph_store clean_start wipes
-  - Plans are easily inspectable (human-readable JSON array)
-  - No dependency on TagIndex / VectorStore / MCP round-trip
-
-Format — a **tree**, one record per user question (the root) whose ordered
-planning rounds (sub-plans) are its children:
-
-  [
-    {
-      "query": "向后移动2m",
-      "description": "complete task (2 step(s) across 2 planning round(s))",
-      "plan_count": 2,          # successful sub-plans (derived)
-      "canceled_count": 0,      # canceled sub-plans (derived)
-      "timestamp_ns": 1785600000000000000,
-      "plans": [
-        {
-          "plan_id": "1",
-          "status": "success",   # success | failed | canceled
-          "description": "记录起点并开始旋转扫描",
-          "steps": [
-            "1. [mapping.map_get_pose] 读取当前位姿",
-            "2. [tiago_camera.camera_snapshot] 拍摄初始图像"
-          ],
-          "rtdl_plan": "{\"plan_id\":\"1\",\"nodes\":[...]}",
-          "raw_rtdl": "{\"op\":\"sequence\",...}",
-          "timestamp_ns": 1785600000000000000
-        },
-        { "...": "second planning round (sub-plan #2)" }
-      ]
-    }
-  ]
-
-Each sub-plan carries its **own** ``rtdl_plan`` (the full RTDL Plan AST for
-that round) and ``raw_rtdl`` (the raw LLM RTDL for that round), so the whole
-per-round execution is preserved instead of flattened into one step list.
-
-``add`` is an upsert keyed on the exact ``query`` (the root) plus ``plan_id``
-(the child): a multi-round task reported once per planning round is
-consolidated into a single root record whose children are the rounds.
-``plan_id=None`` finalizes the root (a rollup summary) rather than adding a
-child; ``plan_id=None`` with non-empty ``steps`` is the legacy "one anonymous
-sub-plan" path used by the ``remember`` plan shortcut.
+Pilot submits rounds under (session_id, task_id) and seals the record with its
+final reply. The verification worker updates that same record. Legacy callers
+of add() continue to merge rounds by question and plan ID.
 """
 
 from __future__ import annotations
@@ -51,9 +11,12 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from . import _locked
 
 log = logging.getLogger("scribe_mem")
 
@@ -63,17 +26,12 @@ _DEFAULT_PTDL_PATH = str(
 
 
 class PtdlStore:
-    """Standalone JSON store for RTDL plan records (tree: query → sub-plans).
-
-    MongoDB ``plan_tasks`` (``_id`` = sha1(query)) is authoritative when
-    available; the JSON file is a graceful-degradation fallback.  Each save
-    also upserts a ``memory_vectors`` row (``kind="plan"``) so plans join
-    ``vector_search`` (design doc §4/§5.1).
-    """
+    """Store task executions in MongoDB plan_tasks and a local JSON snapshot."""
 
     def __init__(self, path: str = "", *, mongo=None, milvus=None, embedder=None):
         self._path = Path(path) if path else Path(_DEFAULT_PTDL_PATH)
         self._entries: List[Dict[str, Any]] = []
+        self._lock = threading.RLock()
         self._mongo = mongo
         self._milvus = milvus
         self._embedder = embedder
@@ -85,6 +43,7 @@ class PtdlStore:
     def path(self) -> str:
         return str(self._path)
 
+    @_locked
     def add(
         self,
         query: str,
@@ -236,15 +195,17 @@ class PtdlStore:
         or ``None`` when no identical question has been saved yet."""
         q = (query or "").strip()
         for entry in self._entries:
-            if (entry.get("query") or "").strip() == q:
+            if not entry.get("execution_id") and (entry.get("query") or "").strip() == q:
                 return entry
         return None
 
+    @_locked
     def list_all(self) -> List[Dict[str, Any]]:
         """Return all saved plan records (most recent last)."""
         return list(self._entries)
 
-    def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    @_locked
+    def search(self, query: str, top_k: int = 5, *, replay_only: bool = False) -> List[Dict[str, Any]]:
         """Keyword-match plans against *query* and return the top *top_k*.
 
         A field-by-field identical question ("same-question detection") always
@@ -259,14 +220,15 @@ class PtdlStore:
         if not query or not self._entries:
             return []
 
-        exact = self._find_exact(query)
-        if exact is not None:
-            rest = self._fuzzy_search(
-                query, [e for e in self._entries if e is not exact], top_k - 1
-            )
-            return [exact] + rest
-        return self._fuzzy_search(query, self._entries, top_k)
+        entries = [e for e in self._entries if not replay_only or
+                   (e.get("execution_id") and e.get("goal_status") == "achieved")]
+        q = query.strip()
+        exact = sorted((e for e in entries if e["query"].strip() == q),
+                       key=lambda e: e.get("timestamp_ns", 0), reverse=True)
+        rest = [e for e in entries if e["query"].strip() != q]
+        return exact[:top_k] + self._fuzzy_search(query, rest, max(0, top_k - len(exact)))
 
+    @_locked
     def search_by_time(
         self,
         start_ts: int = 0,
@@ -323,6 +285,7 @@ class PtdlStore:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [entry for _, entry in scored[:top_k]]
 
+    @_locked
     def remove(self, query: str) -> bool:
         """Remove the first entry whose query matches exactly. Returns True
         if an entry was removed."""
@@ -330,7 +293,7 @@ class PtdlStore:
             if entry.get("query") == query:
                 self._entries.pop(i)
                 self._save()
-                self._delete_backends(query)
+                self._delete_backends(query, entry.get("execution_id", ""))
                 return True
         return False
 
@@ -357,16 +320,15 @@ class PtdlStore:
                 for entry in self._entries:
                     self._mongo.upsert_plan(entry)
 
-    def _save(self) -> None:
+    def _write_json(self, entries) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = str(self._path) + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._entries, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, str(self._path))
-        except OSError as e:
-            log.warning("ptdl_store: failed to save %s: %s", self._path, e)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, str(self._path))
 
+    def _save(self) -> None:
+        self._write_json(self._entries)
         if self._mongo is not None and self._mongo.available:
             for entry in self._entries:
                 self._mongo.upsert_plan(entry)
@@ -376,6 +338,63 @@ class PtdlStore:
     @staticmethod
     def _doc_id(query: str) -> str:
         return hashlib.sha1((query or "").strip().encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def execution_key(session_id: str, task_id: str) -> str:
+        identity = json.dumps([session_id, task_id], ensure_ascii=False)
+        return "exec-" + hashlib.sha1(identity.encode("utf-8")).hexdigest()
+
+    @_locked
+    def record_execution(self, session_id, task_id, query, plans, final_text=None):
+        key = self.execution_key(session_id, task_id)
+        previous = self.get_by_query_key(key)
+        if previous and "final_text" in previous:
+            return previous
+        record = dict(previous or {}, execution_id=key, session_id=session_id,
+                      task_id=task_id, query=query, timestamp_ns=time.time_ns())
+        if final_text is None:
+            children = {p["plan_id"]: p for p in record.get("plans", [])}
+            children.update((p["plan_id"], p) for p in plans)
+            record["plans"] = list(children.values())
+        else:
+            record.update(plans=plans, final_text=final_text, verification_pending=False)
+        record["description"] = " / ".join(p.get("description", "") for p in record["plans"])
+        self._recompute_counts(record)
+        self._commit_execution(record)
+        return record
+
+    @_locked
+    def update_execution(self, record, **fields):
+        # A reset or a newer write invalidates a worker's snapshot.
+        if self.get_by_query_key(record["execution_id"]) is not record:
+            return None
+        updated = dict(record, **fields)
+        self._commit_execution(updated)
+        if updated.get("goal_status"):
+            self._sync_milvus(updated)
+        return updated
+
+    def _commit_execution(self, record):
+        key = record["execution_id"]
+        entries = [e for e in self._entries if e.get("execution_id") != key]
+        entries.append(record)
+        mongo_ready = self._mongo is not None and self._mongo.available
+        if mongo_ready:
+            self._mongo.upsert_plan(record)
+        try:
+            self._write_json(entries)
+        except OSError:
+            if not mongo_ready:
+                raise
+            log.exception("plan saved in Mongo, could not update JSON snapshot")
+        self._entries = entries
+
+    @_locked
+    def clear(self):
+        if self._mongo is not None and self._mongo.available:
+            self._mongo.clear_plans()
+        self._write_json([])
+        self._entries = []
 
     def _sync_milvus(self, entry: Dict[str, Any]) -> None:
         if self._milvus is None or not self._milvus.available:
@@ -392,23 +411,27 @@ class PtdlStore:
         if not vec:
             return
         self._milvus.upsert(
-            self._doc_id(query),
+            entry.get("execution_id") or self._doc_id(query),
             vec,
             kind="plan",
             node_type="",
             timestamp=int(entry.get("timestamp_ns") or 0),
         )
 
-    def _delete_backends(self, query: str) -> None:
+    def _delete_backends(self, query: str, execution_id: str = "") -> None:
         if self._mongo is not None and self._mongo.available:
-            self._mongo.delete_plan(query)
+            if execution_id:
+                self._mongo.delete_plan(query, execution_id)
+            else:
+                self._mongo.delete_plan(query)
         if self._milvus is not None and self._milvus.available:
-            self._milvus.delete(self._doc_id(query))
+            self._milvus.delete(execution_id or self._doc_id(query))
 
+    @_locked
     def get_by_query_key(self, key: str) -> Optional[Dict[str, Any]]:
-        """Return the plan record whose ``sha1(query)`` equals *key*, or None."""
+        """Resolve either an execution ID or a legacy question hash."""
         for entry in self._entries:
-            if self._doc_id(entry.get("query", "")) == key:
+            if (entry.get("execution_id") or self._doc_id(entry.get("query", ""))) == key:
                 return entry
         return None
 

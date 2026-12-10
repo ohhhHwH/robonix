@@ -16,8 +16,10 @@ from __future__ import annotations
 import base64
 import logging
 import os
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from robonix_api.llm import (
     Requirements,
@@ -66,6 +68,20 @@ def _vlm_available() -> bool:
     return bool(cfg["base_url"]) and (
         bool(cfg["api_key"]) or not cfg["requires_key"]
     )
+
+
+def _vlm_transport(url: str, transport_class):
+    # HTTPX parses all environment proxies before it can honor NO_PROXY for loopback.
+    host = (urlsplit(url).hostname or "").removesuffix(".")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        loopback = host == "localhost"
+    else:
+        if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        loopback = address.is_loopback
+    return transport_class() if loopback else None
 
 
 # ── VLM image description ──────────────────────────────────────────────────
@@ -122,7 +138,9 @@ async def _vlm_describe(
 
     try:
         with metrics.Call("memory", "observe", cfg["base_url"], cfg["model"]) as call:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(
+                timeout=30.0, transport=_vlm_transport(url, httpx.AsyncHTTPTransport)
+            ) as client:
                 r = await client.post(url, json=body, headers=headers)
             call.finish(r)
             if r.status_code >= 400:
@@ -247,7 +265,9 @@ async def vlm_answer_question(
 
     try:
         with metrics.Call("memory", "answer", cfg["base_url"], cfg["model"]) as call:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(
+                timeout=30.0, transport=_vlm_transport(url, httpx.AsyncHTTPTransport)
+            ) as client:
                 r = await client.post(url, json=body, headers=headers)
             call.finish(r)
             if r.status_code >= 400:

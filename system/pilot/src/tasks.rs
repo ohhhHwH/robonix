@@ -98,6 +98,9 @@ pub(crate) struct Tree {
     pub description: String,
     /// `running`, then `succeeded`, `failed` or `canceled`.
     pub state: String,
+    /// Executed RTDL and step descriptions retained until the task's final reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_plan: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,8 +253,7 @@ impl TaskTable {
     /// under a new task when none is open; the model may refile it in its next
     /// reply. Empty text is ignored.
     pub(crate) fn receive(&mut self, text: &str) -> Option<&UserMessage> {
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return None;
         }
         let task = match self.newest_open() {
@@ -425,6 +427,7 @@ impl TaskTable {
             task: task.to_string(),
             description: description.to_string(),
             state: TREE_RUNNING.to_string(),
+            saved_plan: None,
         });
     }
 

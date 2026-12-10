@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
+
 _HERE = Path(__file__).resolve().parent
 _SVC = _HERE.parent
 if str(_SVC) not in sys.path:
@@ -15,7 +17,7 @@ if str(_SVC) not in sys.path:
 
 from memory_service.core.types import ObjectCoord
 from memory_service.core.observe import (
-    _template_summary, _vlm_available, _vlm_config,
+    _template_summary, _vlm_available, _vlm_config, _vlm_describe, _vlm_transport, vlm_answer_question,
 )
 
 
@@ -42,6 +44,9 @@ class TestTemplateSummary(unittest.TestCase):
 
 
 class TestVLMConfig(unittest.TestCase):
+
+    def test_remote_endpoint_keeps_httpx_proxy_routing(self):
+        self.assertIsNone(_vlm_transport("https://localhost.example/v1", httpx.HTTPTransport))
 
     def _catalog(self, **fields):
         directory = tempfile.TemporaryDirectory()
@@ -134,6 +139,21 @@ class TestVLMConfig(unittest.TestCase):
             "base_url": "https://legacy.invalid/v1", "api_key": "legacy",
             "model": "legacy-model", "requires_key": True,
         }
+
+
+class TestLocalVLM(unittest.IsolatedAsyncioTestCase):
+    async def test_observation_and_answer_ignore_a_broken_proxy(self):
+        async def endpoint(transport, request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "A desk."}}]})
+
+        env = {"MEM_VLM_BASE_URL": "http://localhost:9000/v1", "MEM_VLM_API_KEY": "local",
+               "all_proxy": "socks://proxy.invalid:1080", "no_proxy": "localhost"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", endpoint),
+        ):
+            self.assertEqual(await _vlm_describe(b"frame", []), "A desk.")
+            self.assertEqual(await vlm_answer_question("What was there?", [], ["Office"]), "A desk.")
 
 
 if __name__ == "__main__":

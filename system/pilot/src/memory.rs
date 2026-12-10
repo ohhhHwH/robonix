@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Long-term-memory dispatch (best-effort, fire-and-forget on errors).
-//
-// Plan memory uses standalone `ptdl_store.json` (via `ptdl_remember` /
-// `ptdl_retrieve` MCP tools) — independent of the CKG graph_store.
-//
-// `prefetch` runs before the first VLM call (opt-in via
-//  ROBONIX_MEMORY_PREFETCH_ENABLED=1).
-// `save_plan` runs after a successful plan completes (fire-and-forget).
-// `try_compact` on session_end.
-//
-// Missing providers are silently tolerated — memory is never load-bearing.
+// Pilot passes task records to Memory and uses its verified plans and object notes.
 
 use crate::pb::contracts::robonix_system_executor_execute_client::RobonixSystemExecutorExecuteClient;
 use crate::pb::executor::rtdl_event::RtdlEventEnum;
 use crate::pb::pilot::rtdl_node_state::RtdlNodeStateEnum;
 use crate::pb::pilot::{CapabilityCall, CapabilityCallResult, Plan, RtdlNode};
-use crate::planner::{ExecutorConn, TreeStep};
+use crate::planner::{ExecutorConn, RTDL_IF, RTDL_REPEAT, RTDL_WHILE};
 use robonix_atlas::client::AtlasClient;
-use robonix_scribe::{debug, info, warn};
+use robonix_scribe::{debug, warn};
 use tonic::Request;
 use uuid::Uuid;
 
@@ -70,24 +60,26 @@ fn single_call_plan(
 /// shape mismatch returns `None` so replay falls back to normal planning.
 fn json_to_plan(json: &str, plan_id: String, session_id: String) -> Option<Plan> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    let root_index = v.get("root_index")?.as_u64()? as u32;
+    let root_index = u32::try_from(v.get("root_index")?.as_u64()?).ok()?;
     let mut nodes = Vec::new();
     for node in v.get("nodes")?.as_array()? {
         let node_kind = match node.get("node_kind")?.as_str()? {
             "sequence" => RTDL_SEQUENCE,
             "parallel" => RTDL_PARALLEL,
             "do" => RTDL_DO,
+            "if" => RTDL_IF,
+            "repeat" => RTDL_REPEAT,
+            "while" => RTDL_WHILE,
             _ => return None,
         };
-        let children = node
-            .get("children")
-            .and_then(|c| c.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_u64().map(|n| n as u32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let children = match node.get("children") {
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(|index| u32::try_from(index.as_u64()?).ok())
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         let call = match node.get("call") {
             Some(serde_json::Value::Object(c)) => {
                 let args_json = c
@@ -129,18 +121,33 @@ fn json_to_plan(json: &str, plan_id: String, session_id: String) -> Option<Plan>
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
-            // `plan_to_json` serializes only sequence/parallel/do nodes, which
-            // never carry these fields; default them for the replayed plan.
-            condition_json: String::new(),
-            bind: String::new(),
-            repeat_count: 0,
-            max_iterations: 0,
+            condition_json: node["condition_json"].as_str().unwrap_or_default().into(),
+            bind: node["bind"].as_str().unwrap_or_default().into(),
+            repeat_count: node["repeat_count"]
+                .as_u64()
+                .unwrap_or_default()
+                .try_into()
+                .ok()?,
+            max_iterations: node["max_iterations"]
+                .as_u64()
+                .unwrap_or_default()
+                .try_into()
+                .ok()?,
         });
+    }
+    if nodes.get(root_index as usize).is_none()
+        || nodes.iter().any(|node| {
+            node.children
+                .iter()
+                .any(|&child| child as usize >= nodes.len())
+        })
+    {
+        return None;
     }
     Some(Plan {
         plan_id,
         session_id,
-        round: 0,
+        round: v["round"].as_u64().unwrap_or_default().try_into().ok()?,
         nodes,
         root_index,
     })
@@ -169,97 +176,64 @@ fn unwrap_mcp_data(output: &str) -> Option<serde_json::Value> {
 /// text suitable for injection into the system prompt, or `None` when the
 /// store is empty, the provider is absent, or an error occurs.
 ///
-/// **Explicit opt-in**: planner.rs gates this behind
-/// `ROBONIX_MEMORY_PREFETCH_ENABLED=1`.  When disabled (default), planning
-/// runs without historical plan context.
 pub async fn prefetch(
     query: &str,
     executor: &mut ExecutorConn,
     target: Option<(String, String)>,
 ) -> Option<String> {
-    let (provider_id, contract_id) = target?;
-
-    let payload = serde_json::json!({
-        "query": query,
-        "top_k": 5,
-    });
-    let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-
-    let plan = single_call_plan(
-        Uuid::new_v4().to_string(),
-        "memory-prefetch".to_string(),
-        0,
-        CapabilityCall {
-            call_id: Uuid::new_v4().to_string(),
-            provider_id,
-            contract_id,
-            args_json: serde_json::json!({ "data": payload_str }).to_string(),
-        },
-        "memory_prefetch",
-    );
-
-    let submitted_plan = plan.clone();
-    let mut stream = executor
-        .graph
-        .execute(Request::new(plan))
-        .await
-        .ok()?
-        .into_inner();
-    while let Ok(Some(event)) = stream.message().await {
-        if event.event_kind == RtdlEventEnum::NodeState as u32
-            && let Some(ns) = event.node_state
-            && is_terminal_executor_state(ns.state)
-        {
-            let r = executor_node_state_to_result(&submitted_plan, ns);
-            if !r.success || r.output.is_empty() {
-                return None;
-            }
-            // Parse ptdl_retrieve response: {"plans": [...]} (possibly wrapped
-            // in the memory service's `{"data": "…"}` MCP envelope).
-            let parsed = unwrap_mcp_data(&r.output)?;
-            let plans = parsed.get("plans")?.as_array()?;
-            if plans.is_empty() {
-                return None;
-            }
-            // Format plans for VLM consumption
-            let mut out = String::from("## Similar successful plans\n\n");
-            for (i, p) in plans.iter().enumerate() {
-                let q = p.get("query").and_then(|v| v.as_str()).unwrap_or("?");
-                let d = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
-                out.push_str(&format!("**Plan {}:** {}\n", i + 1, q));
-                if !d.is_empty() {
-                    out.push_str(&format!("  description: {}\n", d));
-                }
-                // Tree shape: one root record → several sub-plans, each
-                // carrying its own steps. Fall back to a flat `steps` array
-                // for legacy records.
-                if let Some(subs) = p.get("plans").and_then(|v| v.as_array()) {
-                    for sub in subs {
-                        let sd = sub
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if !sd.is_empty() {
-                            out.push_str(&format!("  - {}\n", sd));
-                        }
-                        if let Some(steps) = sub.get("steps").and_then(|v| v.as_array()) {
-                            for s in steps.iter().filter_map(|s| s.as_str()) {
-                                out.push_str(&format!("      {}\n", s));
-                            }
-                        }
-                    }
-                } else if let Some(steps) = p.get("steps").and_then(|v| v.as_array()) {
-                    for s in steps.iter().filter_map(|s| s.as_str()) {
-                        out.push_str(&format!("    {}\n", s));
-                    }
-                }
-                out.push('\n');
-            }
-            debug!("[pilot] memory prefetch: {} plans", plans.len());
-            return Some(out);
-        }
+    let parsed = call_memory(
+        executor.graph.clone(),
+        target?,
+        serde_json::json!({
+            "query": query, "top_k": 5, "replay_only": true
+        }),
+    )
+    .await
+    .ok()?;
+    let plans = parsed.get("plans")?.as_array()?;
+    let plans: Vec<_> = plans
+        .iter()
+        .filter(|plan| plan["execution_id"].is_string() && plan["goal_status"] == "achieved")
+        .collect();
+    if plans.is_empty() {
+        return None;
     }
-    None
+    // Format plans for VLM consumption
+    let mut out = String::from("## Similar successful plans\n\n");
+    for (i, p) in plans.iter().enumerate() {
+        let q = p.get("query").and_then(|v| v.as_str()).unwrap_or("?");
+        let d = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str(&format!("**Plan {}:** {}\n", i + 1, q));
+        if !d.is_empty() {
+            out.push_str(&format!("  description: {}\n", d));
+        }
+        // Tree shape: one root record → several sub-plans, each
+        // carrying its own steps. Fall back to a flat `steps` array
+        // for legacy records.
+        if let Some(subs) = p.get("plans").and_then(|v| v.as_array()) {
+            for sub in subs {
+                let sd = sub
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !sd.is_empty() {
+                    out.push_str(&format!("  - {}\n", sd));
+                }
+                if let Some(steps) = sub.get("steps").and_then(|v| v.as_array()) {
+                    for s in steps.iter().filter_map(|s| s.as_str()) {
+                        out.push_str(&format!("      {}\n", s));
+                    }
+                }
+            }
+        } else if let Some(steps) = p.get("steps").and_then(|v| v.as_array()) {
+            for s in steps.iter().filter_map(|s| s.as_str()) {
+                out.push_str(&format!("    {}\n", s));
+            }
+        }
+        out.push('\n');
+    }
+    debug!("[pilot] memory prefetch: {} plans", plans.len());
+    Some(out)
 }
 
 #[derive(Debug)]
@@ -310,6 +284,9 @@ fn collect_saved_plans(top: &serde_json::Value) -> Vec<SavedPlanAst> {
             })
         })
         .collect();
+    if top.get("execution_id").is_some() {
+        return plans;
+    }
     plans.sort_by(|left, right| {
         match (
             left.saved_plan_id.parse::<u64>(),
@@ -348,287 +325,141 @@ pub async fn try_replay(
     {
         return Vec::new();
     }
-    let Some((provider_id, contract_id)) = target else {
+    let Some(target) = target else {
         return Vec::new();
     };
-
-    let payload = serde_json::json!({
-        "query": query,
-        "top_k": 1,
-    });
-    let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-
-    let plan = single_call_plan(
-        Uuid::new_v4().to_string(),
-        "memory-replay".to_string(),
-        0,
-        CapabilityCall {
-            call_id: Uuid::new_v4().to_string(),
-            provider_id,
-            contract_id,
-            args_json: serde_json::json!({ "data": payload_str }).to_string(),
-        },
-        "memory_replay",
-    );
-
-    let submitted_plan = plan.clone();
-    let mut stream = match executor.graph.execute(Request::new(plan)).await {
-        Ok(resp) => resp.into_inner(),
-        Err(_) => return Vec::new(),
+    let Ok(response) = call_memory(
+        executor.graph.clone(),
+        target,
+        serde_json::json!({
+            "query": query, "top_k": 1, "replay_only": true
+        }),
+    )
+    .await
+    else {
+        return Vec::new();
     };
-    while let Ok(Some(event)) = stream.message().await {
-        if event.event_kind == RtdlEventEnum::NodeState as u32
-            && let Some(ns) = event.node_state
-            && is_terminal_executor_state(ns.state)
-        {
-            let r = executor_node_state_to_result(&submitted_plan, ns);
-            if !r.success || r.output.is_empty() {
-                return Vec::new();
-            }
-            let Some(parsed) = unwrap_mcp_data(&r.output) else {
-                return Vec::new();
-            };
-            let Some(top) = parsed
-                .get("plans")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-            else {
-                return Vec::new();
-            };
-            // Exact-match guard: only an identical question replays directly.
-            if top
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                != query.trim()
-            {
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/pilot_ptdl_debug.log")
-                    .and_then(|mut f| {
-                        use std::io::Write;
-                        writeln!(
-                            f,
-                            "REPLAY MISS (not exact): asked={:?} top={:?}",
-                            query.trim(),
-                            top.get("query").and_then(|v| v.as_str()).unwrap_or("")
-                        )
-                    });
-                return Vec::new();
-            }
-
-            let mut saved_plans = collect_saved_plans(top);
-            // Legacy flat record fallback (pre-tree shape).
-            if saved_plans.is_empty()
-                && let Some(ast) = top.get("rtdl_plan").and_then(|v| v.as_str())
-                && !ast.trim().is_empty()
-            {
-                saved_plans.push(SavedPlanAst {
-                    json: ast.to_string(),
-                    saved_plan_id: "legacy".to_string(),
-                    expected_success: true,
-                    stored_index: 0,
-                });
-            }
-            if saved_plans.is_empty() {
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/pilot_ptdl_debug.log")
-                    .and_then(|mut f| {
-                        use std::io::Write;
-                        writeln!(f, "REPLAY MISS (no rtdl_plan): \"{}\"", query.trim())
-                    });
-                return Vec::new();
-            }
-
-            let mut replayed = Vec::with_capacity(saved_plans.len());
-            for saved in saved_plans {
-                match json_to_plan(
-                    &saved.json,
-                    Uuid::new_v4().to_string(),
-                    "memory-replay".to_string(),
-                ) {
-                    Some(plan) => replayed.push(ReplayPlan {
-                        plan,
-                        saved_plan_id: saved.saved_plan_id,
-                        expected_success: saved.expected_success,
-                    }),
-                    None => {
-                        let _ = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open("/tmp/pilot_ptdl_debug.log")
-                            .and_then(|mut f| {
-                                use std::io::Write;
-                                writeln!(f, "REPLAY MISS (json_to_plan failed): {}", saved.json)
-                            });
-                        return Vec::new();
-                    }
-                }
-            }
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/pilot_ptdl_debug.log")
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    writeln!(
-                        f,
-                        "REPLAY HIT: \"{query}\" → {} sub-plan(s), {} nodes total",
-                        replayed.len(),
-                        replayed.iter().map(|p| p.plan.nodes.len()).sum::<usize>()
-                    )
-                });
-            info!(
-                "[pilot] memory replay: exact match \"{query}\" → direct dispatch ({} sub-plan(s))",
-                replayed.len()
-            );
-            return replayed;
-        }
+    let top = &response["plans"][0];
+    if !top["execution_id"].is_string()
+        || top["goal_status"] != "achieved"
+        || top["query"].as_str().map(str::trim) != Some(query.trim())
+    {
+        return Vec::new();
     }
-    Vec::new()
+
+    let saved = collect_saved_plans(top);
+    // Omitting even one child changes the sequence that produced the verified result.
+    if saved.is_empty()
+        || top["plans"]
+            .as_array()
+            .is_none_or(|plans| plans.len() != saved.len())
+    {
+        return Vec::new();
+    }
+    saved
+        .into_iter()
+        .map(|tree| {
+            Some(ReplayPlan {
+                plan: json_to_plan(
+                    &tree.json,
+                    Uuid::new_v4().to_string(),
+                    "memory-replay".into(),
+                )?,
+                saved_plan_id: tree.saved_plan_id,
+                expected_success: tree.expected_success,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
-// ── PTDL save ──────────────────────────────────────────────────────────────
+async fn call_memory(
+    mut graph: RobonixSystemExecutorExecuteClient<tonic::transport::Channel>,
+    (provider_id, contract_id): (String, String),
+    payload: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let id = Uuid::new_v4().to_string();
+    let plan = single_call_plan(
+        id.clone(),
+        format!("memory-{id}"),
+        0,
+        CapabilityCall {
+            call_id: id,
+            provider_id,
+            contract_id,
+            args_json: serde_json::json!({ "data": payload.to_string() }).to_string(),
+        },
+        "memory",
+    );
+    let mut stream = graph
+        .execute(Request::new(plan.clone()))
+        .await?
+        .into_inner();
+    while let Some(event) = stream.message().await? {
+        if event.event_kind == RtdlEventEnum::NodeState as u32
+            && let Some(ns) = event.node_state
+            && ns.node_index == 1
+            && is_terminal_executor_state(ns.state)
+        {
+            let result = executor_node_state_to_result(&plan, ns);
+            anyhow::ensure!(result.success, "{}", result.error);
+            let data = unwrap_mcp_data(&result.output)
+                .ok_or_else(|| anyhow::anyhow!("invalid Memory response"))?;
+            anyhow::ensure!(data.get("error").is_none(), "{}", data["error"]);
+            return Ok(data);
+        }
+    }
+    anyhow::bail!("Memory call ended without a leaf result")
+}
 
-/// Fire-and-forget: save a successful RTDL plan to `ptdl_store.json` via
-/// the `ptdl_remember` MCP tool on the memory service.
-///
-/// Called from the forest supervisor after a PlanDone with `!any_failed`
-/// and `!canceled`.  The caller has already discovered the
-/// `robonix/service/memory/ptdl_remember` capability and passes the
-/// `(provider_id, contract_id)` target.  Spawns a background task —
-/// errors are logged but never propagated (plan-saving is not load-bearing).
-#[allow(clippy::too_many_arguments)]
+/// Object notes must reach the planner before it dispatches any matching action.
+pub async fn object_safety_notes(
+    query: &str,
+    executor: &ExecutorConn,
+    target: Option<(String, String)>,
+) -> anyhow::Result<String> {
+    let Some(target) = target else {
+        return Ok(String::new());
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call_memory(
+            executor.graph.clone(),
+            target,
+            serde_json::json!({
+                "query": query, "domain": "scene", "vlm_qa": false, "safety_notes_only": true
+            }),
+        ),
+    )
+    .await??;
+    let objects = response["objects"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing safety-note results"))?;
+    if objects.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "Apply these recorded handling precautions when planning actions for the matching object. Use the object IDs to distinguish similar objects.\n{}",
+        response["objects"]
+    ))
+}
+
 pub fn save_plan(
-    executor_graph: RobonixSystemExecutorExecuteClient<tonic::transport::Channel>,
-    ptdl_target: (String, String),
-    user_query: String,
-    plan_description: String,
-    steps: Vec<TreeStep>,
-    rtdl_plan: Option<String>,
-    raw_rtdl: Option<String>,
-    tree_count: usize,
-    canceled_count: usize,
-    plan_id: Option<String>,
+    graph: RobonixSystemExecutorExecuteClient<tonic::transport::Channel>,
+    target: (String, String),
+    payload: serde_json::Value,
 ) {
     tokio::spawn(async move {
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/pilot_ptdl_debug.log")
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(
-                    f,
-                    "save_plan ENTERED: \"{q}\" steps={n} trees={t} canceled={c}",
-                    q = user_query,
-                    n = steps.len(),
-                    t = tree_count,
-                    c = canceled_count,
-                )
-            });
-        let (provider_id, contract_id) = ptdl_target;
-
-        let steps_text: Vec<String> = steps
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!("{}. [{}] {}", i + 1, s.capability, s.description))
-            .collect();
-
-        let payload = serde_json::json!({
-            "query": &user_query,
-            "description": &plan_description,
-            "steps": &steps_text,
-            "plan_count": tree_count,
-            "canceled_count": canceled_count,
-            "rtdl_plan": rtdl_plan,
-            "raw_rtdl": raw_rtdl,
-            "plan_id": plan_id,
-        });
-        let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-        let args_json = serde_json::json!({ "data": payload_str }).to_string();
-
-        let plan = single_call_plan(
-            Uuid::new_v4().to_string(),
-            format!("ptdl-save-{}", Uuid::new_v4()),
-            0,
-            CapabilityCall {
-                call_id: Uuid::new_v4().to_string(),
-                provider_id,
-                contract_id,
-                args_json,
-            },
-            "ptdl_save",
-        );
-
-        let submitted_plan = plan.clone();
-        let mut executor = executor_graph;
-        let stream_result = executor.execute(Request::new(plan)).await;
-        match stream_result {
-            Ok(resp) => {
-                let mut stream = resp.into_inner();
-                while let Ok(Some(event)) = stream.message().await {
-                    if event.event_kind == RtdlEventEnum::NodeState as u32
-                        && let Some(ns) = event.node_state
-                        && is_terminal_executor_state(ns.state)
-                    {
-                        let r = executor_node_state_to_result(&submitted_plan, ns);
-                        if r.success {
-                            let _ = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/pilot_ptdl_debug.log")
-                                .and_then(|mut f| {
-                                    use std::io::Write;
-                                    writeln!(f, "save_plan: OK \"{user_query}\"")
-                                });
-                            info!(
-                                "[pilot] ptdl save: \"{user_query}\" ({n} steps)",
-                                n = steps_text.len()
-                            );
-                        } else {
-                            let _ = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/pilot_ptdl_debug.log")
-                                .and_then(|mut f| {
-                                    use std::io::Write;
-                                    writeln!(
-                                        f,
-                                        "save_plan: MEMORY ERROR \"{user_query}\": {}",
-                                        r.error
-                                    )
-                                });
-                            warn!(
-                                "[pilot] ptdl save: \"{user_query}\" memory error: {}",
-                                r.error
-                            );
-                        }
-                        return;
-                    }
-                }
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/pilot_ptdl_debug.log")
-                    .and_then(|mut f| {
-                        use std::io::Write;
-                        writeln!(f, "save_plan: NO TERMINAL STATE \"{user_query}\"")
-                    });
-            }
-            Err(status) => {
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/pilot_ptdl_debug.log")
-                    .and_then(|mut f| {
-                        use std::io::Write;
-                        writeln!(f, "save_plan: RPC FAILED \"{user_query}\": {status}")
-                    });
+        for _ in 0..2 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                call_memory(graph.clone(), target.clone(), payload.clone()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => return,
+                Ok(Err(err)) => warn!("[pilot] plan memory write failed: {err}"),
+                Err(_) => warn!("[pilot] plan memory write timed out"),
             }
         }
     });
@@ -733,6 +564,28 @@ fn executor_node_state_to_result(
 mod tests {
     use super::collect_saved_plans;
     use serde_json::json;
+
+    #[test]
+    fn execution_replays_in_dispatch_order_with_its_control_flow() {
+        let ast = json!({"round": 4, "root_index": 0, "nodes": [
+            {"node_kind":"while", "children":[1], "condition_json":"true", "max_iterations":3},
+            {"node_kind":"repeat", "children":[2], "repeat_count":2},
+            {"node_kind":"if", "children":[3], "condition_json":"true"},
+            {"node_kind":"do", "bind":"pose", "call":{"contract_id":"get_pose","args":{}}}
+        ]})
+        .to_string();
+        let root = json!({"execution_id":"example", "plans":[
+            {"plan_id":"10","rtdl_plan":ast}, {"plan_id":"2","rtdl_plan":ast}
+        ]});
+        let saved = collect_saved_plans(&root);
+        assert_eq!(saved[0].saved_plan_id, "10");
+        let plan = super::json_to_plan(&saved[0].json, "new".into(), "s".into()).unwrap();
+        assert_eq!(plan.round, 4);
+        assert_eq!(plan.nodes[0].max_iterations, 3);
+        assert_eq!(plan.nodes[1].repeat_count, 2);
+        assert_eq!(plan.nodes[2].condition_json, "true");
+        assert_eq!(plan.nodes[3].bind, "pose");
+    }
 
     /// Replay includes failed trees and orders numeric historical ids correctly.
     #[test]

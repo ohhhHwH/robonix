@@ -11,26 +11,19 @@ Interface is designed so a NetworkX / Neo4j backend can be swapped in later.
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.types import CausalRelation, CausalEdge, MemoryNode, NodeType
+from . import _locked
 
 log = logging.getLogger("scribe_mem")
-
-
-def _locked(method):
-    @functools.wraps(method)
-    def wrapper(self, *args, **kwargs):
-        with self._lock:
-            return method(self, *args, **kwargs)
-    return wrapper
 
 
 class GraphStore:
@@ -69,8 +62,24 @@ class GraphStore:
         self._milvus = milvus
         self._embedder = embedder
         self._translator = translator
-
+        self._notes_file = self._data_dir / "safety_notes.json"
+        self._notes = json.loads(self._notes_file.read_text(encoding="utf-8")) if self._notes_file.exists() else {}
         self._load()
+        if not self._notes_file.exists():
+            # Earlier snapshots kept manual notes only on the observation itself.
+            notes = {}
+            for node in sorted(self._nodes.values(), key=lambda n: n.timestamp):
+                for obj in node.spatial_data.objects if node.spatial_data else ():
+                    if obj.obj_id and obj.safety_note:
+                        labels = sorted({s for s in (obj.label, obj.label_en, obj.label_zh) if s})
+                        notes[obj.obj_id] = {"labels": labels, "safety_note": obj.safety_note}
+            if notes:
+                self._write_notes(notes)
+        restored = [n for n in self._nodes.values() if self._inherit_notes(n)]
+        if restored:
+            self._persist()
+            for node in restored:
+                self._sync_milvus_upsert(node)
 
     # ── Node CRUD ──────────────────────────────────────────────────────
 
@@ -89,6 +98,7 @@ class GraphStore:
         if node.created_at == 0:
             node.created_at = time.time_ns()
 
+        self._inherit_notes(node)
         self._nodes[node.node_id] = node
         if node.node_id not in self._children:
             self._children[node.node_id] = set()
@@ -124,6 +134,7 @@ class GraphStore:
                 f"expected {existing.version}, got {node.version}"
             )
         node.version += 1
+        self._inherit_notes(node)
         self._nodes[node_id] = node
         self._persist()
         self._sync_milvus_upsert(node)
@@ -171,6 +182,8 @@ class GraphStore:
     @_locked
     def clear_all(self) -> None:
         """Remove all nodes, edges, and reset the ID counter."""
+        self._notes_file.unlink(missing_ok=True)
+        self._notes.clear()
         self._nodes.clear()
         self._children.clear()
         self._parents.clear()
@@ -271,24 +284,67 @@ class GraphStore:
         is part of ``_scene_embed_text``.
         """
         note = (safety_note or "").strip()
-        changed: List[MemoryNode] = []
-        for node in self._nodes.values():
-            if node.spatial_data is None:
-                continue
-            touched = False
-            for coord in node.spatial_data.objects:
-                if coord.obj_id == obj_id and coord.safety_note != note:
-                    coord.safety_note = note
-                    touched = True
-            if touched:
-                node.embedding = []  # stale — safety note joins the embed text
-                changed.append(node)
+        objects = [obj for node in self._nodes.values() if node.spatial_data
+                   for obj in node.spatial_data.objects if obj.obj_id == obj_id]
+        previous = self._notes.get(obj_id)
+        if not objects and previous is None:
+            return 0
+        labels = {label for obj in objects for label in (obj.label, obj.label_en, obj.label_zh) if label}
+        annotation = {"labels": sorted(labels.union((previous or {}).get("labels", []))),
+                      "safety_note": note}
+        if previous != annotation:
+            self._write_notes({**self._notes, obj_id: annotation})
+        changed = [n for n in self._nodes.values() if self._inherit_notes(n)]
         if not changed:
             return 0
         self._persist()
         for node in changed:
             self._sync_milvus_upsert(node)
         return len(changed)
+
+    def _write_notes(self, notes):
+        tmp = self._notes_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(notes, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._notes_file)
+        self._notes = notes
+
+    def _inherit_notes(self, node: MemoryNode) -> bool:
+        changed = False
+        for obj in node.spatial_data.objects if node.spatial_data else ():
+            annotation = self._notes.get(obj.obj_id)
+            if annotation is not None and obj.safety_note != annotation["safety_note"]:
+                obj.safety_note = annotation["safety_note"]
+                node.embedding = []
+                changed = True
+        return changed
+
+    @_locked
+    def matching_safety_notes(self, query, hits=()):
+        """Prefer explicit object names, including annotations from a previous boot."""
+        words = query.casefold()
+        known_ids = set(self._notes)
+        known_ids.update(o.obj_id for n in self._nodes.values() if n.spatial_data
+                         for o in n.spatial_data.objects if o.obj_id)
+        explicit_ids = {i for i in known_ids if i.casefold() in words and
+                        re.search(r"(?<![a-z0-9_-])" + re.escape(i.casefold()) + r"(?![a-z0-9_-])", words)}
+        matches = []
+        for obj_id, annotation in self._notes.items():
+            labels = annotation["labels"]
+            match = obj_id in explicit_ids if explicit_ids else any(s.casefold() in words for s in labels)
+            if annotation["safety_note"] and match:
+                matches.append({"obj_id": obj_id, "label": " / ".join(labels),
+                                "safety_note": annotation["safety_note"]})
+        if matches or not hits:
+            return matches
+        # A semantic match may be in another language. Keep the owning object
+        # with each note so the planner can disambiguate the top observation.
+        candidates = {}
+        for hit in hits if explicit_ids else hits[:1]:
+            objects = ((hit.get("scene") or {}).get("spatial_data") or {}).get("objects", [])
+            for obj in objects:
+                if obj.get("safety_note") and (not explicit_ids or obj["obj_id"] in explicit_ids):
+                    candidates[obj["obj_id"]] = {k: obj[k] for k in ("obj_id", "label", "safety_note")}
+        return list(candidates.values())
 
     def _scene_embed_text(self, node: MemoryNode) -> str:
         """Chinese embed text for a scene node (design doc 补充：双路径 embedding).

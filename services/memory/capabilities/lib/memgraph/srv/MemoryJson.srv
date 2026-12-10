@@ -1,0 +1,4 @@
+# The MCP handlers accept one JSON string in the data field.
+string data
+---
+string data

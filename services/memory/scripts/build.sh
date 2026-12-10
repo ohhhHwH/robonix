@@ -48,7 +48,9 @@ fi
 echo "[build] uv → $_UV ($($_UV --version 2>/dev/null || echo unknown))"
 
 # ── 2. uv venv ──────────────────────────────────────────────────────────
-if [[ ! -d "$VENV" ]]; then
+if [[ -f "/opt/ros/${ROS_DISTRO:-humble}/setup.bash" ]]; then
+    "$_UV" venv --python /usr/bin/python3 --system-site-packages --allow-existing "$VENV"
+elif [[ ! -d "$VENV" ]]; then
     echo "[build] uv venv → $VENV"
     "$_UV" venv "$VENV"
 fi

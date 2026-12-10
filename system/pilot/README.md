@@ -263,19 +263,10 @@ Variables are isolated per plan; loops update the same binding each iteration. B
 During streamed generation, Pilot submits completed ordinary nodes as soon as they are safe to dispatch. It submits an `if`, `repeat`, or `while` subtree after its full JSON object closes; Executor can then evaluate its condition or repeat its body without relying on later model output.
 The `[pilot/rtdl]` plan tree logs include repeat counts, while limits, condition expressions and do binding names. Expressions and binding names use bounded previews. `[pilot/forest]` logs every Executor node-state event at info level and summarizes the completed plan. Compare the planned fields and forest events with Executor's `[executor/rtdl]` records to check what actually ran.
 
-## Exact-query history replay
+## Task memory and exact-query replay
 
-With `ROBONIX_MEMORY_REPLAY_ENABLED` enabled (the default), an exact query hit
-reconstructs every stored RTDL tree and dispatches it without calling the VLM.
-Trees run in their original numeric `plan_id` order rather than storage order,
-because overlapping trees are persisted when they finish. Historical
-failed/canceled trees are also replayed: they may have produced state needed by
-later recovery trees. A repeated failure from such a tree is allowed to
-continue. A historically successful navigation receives one bounded retry when
-planning, control, or result verification fails; any other new failure stops
-dependent work and reports the Pilot session as failed.
+Pilot submits each completed RTDL tree to Memory with its session ID, task ID and original request. When the task closes, Pilot submits the trees in dispatch order and the same final reply it sends to the user. An ongoing task can ask for clarification across turns before this final save. Memory takes the end-of-task picture and writes the verdict asynchronously.
 
-For asynchronous calls, Pilot records the new `run_id` retained in Executor's
-terminal result and binds it into later matching status/cancel calls, replacing
-any stale id saved by an earlier process. Set
-`ROBONIX_MEMORY_REPLAY_ENABLED=0` to force normal VLM planning.
+With `ROBONIX_MEMORY_REPLAY_ENABLED` enabled (the default), a new task can replay an exact query whose execution Memory marked `achieved`. Pilot preserves the executed sequence, including earlier failed trees that led to a verified recovery. Replayed start calls bind their new run IDs into subsequent status and cancel calls. A newly failed step that previously succeeded stops dependent work after the existing navigation retry. The replay produces a new execution record and goes through the same final save. Set `ROBONIX_MEMORY_REPLAY_ENABLED=0` to force planning.
+
+Before planning an object interaction, Pilot retrieves current object IDs, labels and handling notes via `mem_search`. A matching note sends a repeated task through planning so the model can incorporate the precaution into its actions. The model can write a user-provided note through `set_object_safety_note`.

@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/service/memory/ptdl_retrieve"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "Retrieve saved RTDL plans by the original question."
+
+[mode]
+type = "rpc"

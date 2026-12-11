@@ -118,7 +118,7 @@ def freeze_logs(batch):
     (e/"submission-audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2))
     root = Path(__file__).resolve().parents[3]
     if (root/".git").exists():
-        scope = ["services/memory/memory_service","services/memory/capabilities","services/memory/package_manifest.yaml","services/memory/scripts","services/memory/pyproject.toml","system/pilot/src","pylib/robonix-api/robonix_api","uv.lock"]
+        scope = ["services/memory/memory_service","services/memory/capabilities","services/memory/package_manifest.yaml","services/memory/scripts","services/memory/tests/*office_demo34*","services/memory/pyproject.toml","system/pilot/src","system/executor/src","pylib/robonix-api/robonix_api","uv.lock"]
         def git(*args):
             return subprocess.check_output(["git","-C",str(root),*args],text=True).splitlines()
         changed = set(git("diff","--name-only","HEAD","--",*scope)) | set(git("ls-files","--others","--exclude-standard","--",*scope))
@@ -262,23 +262,33 @@ def plan_table(events, record, transcript, node_results):
 
 
 def frame_html(evidence, record, title):
-    if not record or not record.get("image_ref"):
-        return '<p class="empty">本任务没有已保存的规划末帧。</p>'
-    filename = f'{record["execution_id"]}.jpg'
-    path = evidence/filename
-    reference = f'<code>{h(record["image_ref"])}</code>'
-    if not path.is_file():
-        return f'<p class="empty">记录中有引用 {reference}，证据目录中缺少对应文件。</p>'
-    jpeg = path.read_bytes()
-    digest = hashlib.sha256(jpeg).hexdigest()
-    if digest != record.get("image_sha256"):
-        return f'<p class="empty">证据文件的 SHA-256 与 {reference} 的存储记录不符，无法确认末帧。</p>'
-    ns = record.get("frame_ts")
-    stamp = (f'{clock(ns // 10**9)}.{ns % 10**9 // 10**6:03d}' if isinstance(ns, int) else "未记时间")
-    encoded = base64.b64encode(jpeg).decode("ascii")
-    return (f'<figure><img src="data:image/jpeg;base64,{encoded}" alt="{h(title)} · Memory 保存的末帧">'
-            f'<figcaption>采集于 {stamp}，JPEG 共 {len(jpeg):,} 字节。<br>{reference}'
-            f'<br>SHA-256 <code>{digest}</code></figcaption></figure>')
+    record = record or {}
+    images = record.get("verification_evidence", {}).get("images")
+    legacy = images is None
+    if legacy and record.get("image_ref"):
+        images = [dict(role="current", ref=record["image_ref"], sha256=record.get("image_sha256"),
+                       media_type="image/jpeg", frame_ts=record.get("frame_ts"))]
+    figures = []
+    for image in images or []:
+        ref = image["ref"]
+        path = (evidence/f'{record["execution_id"]}.jpg' if legacy else evidence.parent/ref).resolve()
+        kind = "现场末帧" if image["role"] == "current" else "检索使用的历史图"
+        if not path.is_relative_to(evidence.parent.resolve()) or not path.is_file():
+            figures.append(f'<p class="empty">{kind}文件缺失 · <code>{h(ref)}</code></p>')
+            continue
+        data = path.read_bytes()
+        mime = image["media_type"]
+        if hashlib.sha256(data).hexdigest() != image["sha256"] or mime not in {"image/jpeg","image/png","image/webp","image/gif"}:
+            figures.append(f'<p class="empty">{kind}的摘要或文件类型校验失败 · <code>{h(ref)}</code></p>')
+            continue
+        encoded = base64.b64encode(data).decode("ascii")
+        stamp = f' · 相机时间戳 {h(image["frame_ts"])} ns' if image.get("frame_ts") is not None else ""
+        figures.append(f'<figure><img src="data:{mime};base64,{encoded}" alt="{h(title)} · {kind}">'
+                       f'<figcaption>{kind} · {len(data):,} 字节{stamp} · <code>{h(ref)}</code>'
+                       f'<br>SHA-256 <code>{h(image["sha256"])}</code></figcaption></figure>')
+        if image.get("sources"):
+            figures.append(json_details("查看历史图的来源节点、时间与检索调用", image["sources"], "image-sources"))
+    return "".join(figures) or '<p class="empty">本次规划记忆没有归档图像。</p>'
 
 
 def verdict_html(record, exchanges, changes):
@@ -290,12 +300,23 @@ def verdict_html(record, exchanges, changes):
         return ('<p class="empty">记录没有已存判定。下方仅列出其中存在的校验字段。</p>'
                 + json_block(fields, "memory-verdict"))
     answer_hash = hashlib.sha256(record.get("final_text", "").encode()).hexdigest()
-    matched = [r for r in exchanges if r.get("query") == record.get("query")
-               and r.get("image_sha256") == record.get("image_sha256") and r.get("answer_sha256") == answer_hash]
+    candidates = [r for r in exchanges if r.get("query") == record.get("query") and r.get("answer_sha256") == answer_hash]
+    archive = record.get("verification_evidence")
+    if archive is None:
+        matched = [r for r in candidates if r.get("image_sha256") == record.get("image_sha256")]
+    else:
+        digests = {im["ref"]: im["sha256"] for im in archive["images"]}
+        expected = [[digests[ref] for ref in a["image_refs"]] for a in record.get("verification_attempts", [])
+                    if a.get("submitted", True)]
+        matched = [r for r in candidates if r.get("image_hashes") in expected and r.get("searches") == archive["texts"]]
     replies = [r for r in matched if r["kind"] == "goal_response"]
     pieces = []
     if matched:
-        pieces.append('<p>已核对发给模型的原始问题、最终回答和 JPEG。回答和图像的 SHA-256 与本条记忆一致。</p>')
+        pieces.append('<p>已核对原始问题和最终回答。' + (
+            f'实发的检索文字、{len(matched[0]["image_hashes"])} 张图片的顺序和 SHA-256 与该次归档一致。'
+            if archive is not None else '实发末帧的 SHA-256 与归档一致。') + '</p>')
+    elif candidates:
+        pieces.append('<p>采到相同问题和回答的请求，未匹配到本条记忆的送审材料。</p>')
     for r in replies:
         pieces.append(f'<p><b>模型原始回复</b>　{clock(r["time"])} · HTTP {h(r["http_status"])}</p>'
                       f'<pre data-json="vlm-response"><code>{h(r["content"])}</code></pre>')
@@ -388,7 +409,7 @@ def case_html(case, e, saved, record_source, previous, assessment, node_results,
 <small>提交 {clock(case["start"])} · 会话 <code>{h(session)}</code> · Pilot turn_id <code>{task_id}</code></small></section>
 <section data-field="plan"><h3>规划</h3>{plan_table(events,record,transcript,node_results)}</section>
 <section data-field="answer"><h3>最终回答</h3>{answer}</section>
-<div class="pair"><section data-field="frame"><h3>最后图像帧</h3>{frame_html(e,record,title)}</section>
+<div class="pair"><section data-field="frame"><h3>现场末帧与历史图像</h3>{frame_html(e,record,title)}</section>
 <section data-field="verdict"><h3>VLM 判别结果 JSON</h3>{verdict_html(record,exchanges,changes)}</section></div>
 <section data-field="memory"><h3>最终 RTDL / Scene Memory 数据</h3>{memory_html(case,record,scene,previous,record_source)}</section>
 {comment}</article>'''
@@ -504,7 +525,8 @@ def build(batch):
     for r in rows(e/"goal-exchanges.jsonl"):
         if r["kind"] == "goal_response" and not any(
             x["kind"] == "goal_response" and x["answer_sha256"] == r["answer_sha256"]
-            and x["image_sha256"] == r["image_sha256"] and x["content"] == r["content"]
+            and x.get("image_hashes", x.get("image_sha256")) == r.get("image_hashes", r.get("image_sha256"))
+            and x.get("searches") == r.get("searches") and x["content"] == r["content"]
             and abs(x["time"] - r["time"]) < 2 for x in exchanges
         ):
             exchanges.append(r)

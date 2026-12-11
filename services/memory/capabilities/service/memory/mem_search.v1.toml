@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/service/memory/mem_search"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "Recall scene observations, memory nodes or saved plans. Visual QA uses matching observation images by default. Use safety_notes_only to read handling notes."
+
+[mode]
+type = "rpc"

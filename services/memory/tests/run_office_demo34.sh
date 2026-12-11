@@ -105,13 +105,13 @@ for prefix, url, model, key in [('Pilot',os.environ['OFFICE_PILOT_URL'],os.envir
             time.sleep(2)
 repo = Path(os.environ['ROBONIX_SOURCE_PATH'])
 def git(*args): return subprocess.check_output(['git','-C',str(repo),*args])
-rev = dict(commit=git('rev-parse','HEAD').decode().strip(), tracked_diff_sha256=hashlib.sha256(git('diff','HEAD','--','services/memory','system/pilot','pylib/robonix-api')).hexdigest(), world_sha256=hashlib.sha256((repo/'examples/webots/sim/ros_ws/src/eaios_webots/worlds/office.wbt').read_bytes()).hexdigest(), pilot_model=os.environ['OFFICE_PILOT_MODEL'], pilot_url=os.environ['OFFICE_PILOT_URL'], vision_model=os.environ['VLM_MODEL'], vision_url=os.environ['MEM_VLM_BASE_URL'], scene_url=os.environ['VLM_BASE_URL'], observe_local_port=int(os.environ.get('OFFICE_OBSERVE_VLM_PORT','0')))
+rev = dict(commit=git('rev-parse','HEAD').decode().strip(), tracked_diff_sha256=hashlib.sha256(git('diff','HEAD','--','services/memory','system/pilot','system/executor','pylib/robonix-api')).hexdigest(), world_sha256=hashlib.sha256((repo/'examples/webots/sim/ros_ws/src/eaios_webots/worlds/office.wbt').read_bytes()).hexdigest(), pilot_model=os.environ['OFFICE_PILOT_MODEL'], pilot_url=os.environ['OFFICE_PILOT_URL'], vision_model=os.environ['VLM_MODEL'], vision_url=os.environ['MEM_VLM_BASE_URL'], scene_url=os.environ['VLM_BASE_URL'], observe_local_port=int(os.environ.get('OFFICE_OBSERVE_VLM_PORT','0')))
 rev["pilot_idle_timeout_s"] = int(os.environ.get("ROBONIX_PILOT_VLM_IDLE_TIMEOUT_SECS", "30"))
 if os.environ.get("OFFICE_LLAMA_SERVER"):
     rev["memory_model_context"] = int(os.environ.get("OFFICE_LLAMA_CONTEXT", "32768"))
 (out/'evidence/environment.json').write_text(json.dumps(rev,indent=2))
 PY
-    (cd "$repo" && cargo build --release --offline -p robonix-pilot) >"$batch/private/build.log" 2>&1
+    (cd "$repo" && cargo build --release --offline -p robonix-pilot -p robonix-executor) >"$batch/private/build.log" 2>&1
     rbnx codegen -p "$repo/services/memory" --mcp >>"$batch/private/build.log" 2>&1
     if [[ $(docker inspect -f '{{.State.Running}}' robonix_tiago_sim 2>/dev/null || :) = true ]]; then
         [[ ${OFFICE_ADOPT_TEST_SIM:-0} = 1 ]] || { echo "An existing simulator requires an explicit OFFICE_ADOPT_TEST_SIM=1."; exit 1; }

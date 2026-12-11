@@ -59,7 +59,8 @@ def test_duplicate_saves_share_the_frame_and_keep_dispatch_order(evidence):
     def judge(query, answer, saved):
         started.set()
         assert release.wait(4)
-        assert (query, answer, saved) == (QUESTION, ANSWER, jpeg)
+        assert (query, answer) == (QUESTION, ANSWER)
+        assert [(meta["role"], data) for meta, data in saved["images"]] == [("current", jpeg)]
         return "achieved", "The glass is on the blue tray."
 
     judge_spy = Mock(side_effect=judge)
@@ -82,7 +83,7 @@ def test_duplicate_saves_share_the_frame_and_keep_dispatch_order(evidence):
         assert verdict(store, key)["goal_status"] == "achieved"
         assert [r["execution_id"] for r in store.search(QUESTION, replay_only=True)] == [key]
         capture.assert_called_once_with()
-        judge_spy.assert_called_once_with(QUESTION, ANSWER, jpeg)
+        assert judge_spy.call_count == 1
     finally:
         release.set()
         worker.stop()
@@ -130,7 +131,10 @@ def test_unusable_evidence_is_unknown(evidence, failure):
     try:
         record = verdict(store, key)
         assert record["goal_status"] == "unknown" and record["goal_reason"]
-        assert judge.call_count == (2 if failure == "invalid_verdict" else 0)
+        assert judge.call_count == (0 if failure == "answer" else 2)
+        if failure in ("camera", "missing", "changed"):
+            evidence = judge.call_args.args[2]
+            assert not evidence["images"] and evidence["missing"][0]["role"] == "current"
     finally:
         worker.stop()
 
@@ -151,9 +155,12 @@ def test_local_vlm_receives_the_two_texts_and_one_original_jpeg(monkeypatch, evi
     monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,::1")
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", endpoint)
     monkeypatch.delenv("ROBONIX_LLM_METRICS_DIR", raising=False)
-    assert verification.judge_goal(QUESTION, ANSWER, jpeg) == ("failed", "Tray is empty.")
-    text, image = captured["messages"][1]["content"]
-    assert json.loads(text["text"]) == {"query": QUESTION, "final_text": ANSWER}
+    meta = {"role": "current", "media_type": "image/jpeg"}
+    evidence = {"images": [(meta, jpeg)], "texts": [], "missing": []}
+    assert verification.judge_goal(QUESTION, ANSWER, evidence) == ("failed", "Tray is empty.")
+    text, label, image = captured["messages"][1]["content"]
+    assert json.loads(label["text"]) == meta
+    assert json.loads(text["text"]) == {"query": QUESTION, "final_text": ANSWER, "searches": [], "missing": []}
     prefix, data = image["image_url"]["url"].split(",", 1)
     assert prefix == "data:image/jpeg;base64" and base64.b64decode(data) == jpeg
 
@@ -172,3 +179,92 @@ def test_single_camera_snapshot_preserves_jpeg_and_timestamp(monkeypatch, eviden
     assert verification.capture_frame("memory") == (jpeg, 9_000_000_005)
     channel.call.assert_called_once_with({}, timeout=5)
     atlas.find_unique_capability.assert_not_called()
+
+
+def test_scope_replan_rotation_abort_and_restart(evidence):
+    store, images, jpeg = evidence
+    writer = verification.GoalVerification(store, images, lambda: (jpeg, 77))
+    url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+
+    def record(plan, tag, image=False, task=None):
+        writer.searches.record(dict(session_id="S", task_id=task, plan_id=plan, call_id=plan + ":0"),
+                               dict(query="sofa", text=tag, vlm_qa=image,
+                                    images=[dict(url=url, node_id=12, frame_ts=8)] if image else []),
+                               time.time_ns())
+
+    record("p", "look 1", True)
+    record("other", "unrelated")
+    record("p", "look 2", True)
+    writer.save_round("S", "T", QUESTION, [tree("p")])
+    writer.discard("S", "Other", ["other"])
+    record("other", "late")
+    record("replan", "text reply")
+    record("direct", "safety note", task="T")
+    reopened = PtdlStore(store.path)
+    judge = Mock(return_value=("achieved", "Supported by the past observation."))
+    final = verification.GoalVerification(reopened, images, lambda: (jpeg, 90), judge)
+    key = final.save("S", "T", QUESTION, [tree("p"), tree("replan")], ANSWER)
+    final.start()
+    try:
+        saved = verdict(reopened, key)
+        archive = saved["verification_evidence"]
+        assert [r["text"] for r in archive["texts"]] == ["look 1", "look 2", "text reply", "safety note"]
+        assert [i["role"] for i in archive["images"]] == ["current", "history"]
+        assert [s["search_index"] for s in archive["images"][1]["sources"]] == [0, 1]
+        assert [(m["role"], b) for m, b in judge.call_args.args[2]["images"]] == [("current", jpeg), ("history", jpeg)]
+        assert saved["verification_attempts"][0]["image_refs"] == [i["ref"] for i in archive["images"]]
+        final.discard("S", "T", ["p"])
+        record("p", "late completion")
+        with final.searches.transaction() as db:
+            assert db.execute("SELECT COUNT(*) FROM searches").fetchone()[0] == 0
+        assert reopened.get_by_query_key(key) is saved
+    finally:
+        final.stop()
+
+
+def test_failed_archive_keeps_search_and_orphans_expire(evidence, monkeypatch):
+    store, images, jpeg = evidence
+    worker = verification.GoalVerification(store, images, lambda: (jpeg, 77))
+    payload = dict(query="chair", text="by the window", vlm_qa=False, images=[])
+    scope = dict(session_id="s", task_id="T", call_id="call")
+    worker.searches.record(scope, dict(payload), time.time_ns())
+    worker.searches.record(dict(scope, task_id="orphan"), dict(payload), 1)
+    worker.searches.expire()
+    with monkeypatch.context() as m:
+        m.setattr(store, "record_execution", Mock(side_effect=OSError("full")))
+        with pytest.raises(OSError):
+            worker.save("s", "T", QUESTION, [], ANSWER)
+    key = worker.save("s", "T", QUESTION, [], ANSWER)
+    assert store.get_by_query_key(key)["verification_evidence"]["texts"][0]["text"] == "by the window"
+    with worker.searches.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM searches").fetchone()[0] == 0
+
+
+def test_refiled_and_resumed_messages_keep_their_own_searches(evidence):
+    store, images, jpeg = evidence
+    worker = verification.GoalVerification(store, images, lambda: (jpeg, 1))
+
+    def note(message, text):
+        scope = dict(session_id="s", task_id="T1", message_id=message, plan_id="notes", call_id=message)
+        worker.searches.record(scope, dict(query="cup", text=text, vlm_qa=False, images=[]), time.time_ns())
+
+    note("m1", "interrupted work")
+    note("m2", "refiled under T2")
+    worker.discard("s", "T1", ["old"], ["m1"])
+    note("m1", "late")
+    old = worker.save("s", "T1", QUESTION, [tree("old")], ANSWER, ["m1"])
+    assert store.get_by_query_key(old) is None
+    note("m3", "resumed T1")
+    key = worker.save("s", "T1", QUESTION, [], ANSWER, ["m1", "m3"])
+    other = worker.save("s", "T2", QUESTION, [], ANSWER, ["m2"])
+    assert [r["text"] for r in store.get_by_query_key(key)["verification_evidence"]["texts"]] == ["resumed T1"]
+    assert [r["text"] for r in store.get_by_query_key(other)["verification_evidence"]["texts"]] == ["refiled under T2"]
+
+
+def test_text_only_answer_cannot_shadow_an_earlier_replay(evidence):
+    store, _, _ = evidence
+    for task, plans in [("old", [tree("p")]), ("new", [])]:
+        record = store.record_execution("s", task, QUESTION, plans, ANSWER)
+        store.update_execution(record, goal_status="achieved")
+    assert store.search(QUESTION, top_k=1)[0]["task_id"] == "new"
+    assert store.search(QUESTION, top_k=1, replay_only=True)[0]["task_id"] == "old"

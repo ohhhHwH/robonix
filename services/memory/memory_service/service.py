@@ -169,6 +169,8 @@ def _reset_memory_state() -> None:
     if os.path.exists(graph_json):
         os.remove(graph_json)
 
+    if _MCP_AVAILABLE:
+        _verification.searches.clear()
     _ptdl.clear()
     # PTDL deletion (explicit /reset) also clears plan vectors + Mongo plans.
     if _milvus is not None:
@@ -233,11 +235,8 @@ _graph = GraphStore(data_dir=MEMORY_DIR, mongo=_mongo, milvus=_milvus,
 _tags = TagIndex()
 _vectors = VectorStore(alpha=0.3, embedding_enabled=_ENABLE_EMBEDDING,
                        embedder=_bge if _ENABLE_EMBEDDING else None)
-_timeline = ObjectTimeline()
 _images = ImageStore(image_root=IMAGES_DIR, mongo=_mongo)
-_remember_pipe = RememberPipeline(_graph, _tags, _vectors, _images,
-                                  object_timeline=_timeline,
-                                  translator=_translator)
+_remember_pipe = RememberPipeline(_graph, _tags, _vectors, _images, translator=_translator)
 _retrieve_pipe = RetrievePipeline(_graph, _tags, _vectors, image_store=_images)
 _compact_pipe = CompactPipeline(_graph)
 
@@ -277,7 +276,8 @@ class MemoryService:
             self.graph = _graph
             self.tags = _tags
             self.vectors = _vectors
-            self.timeline = _timeline
+            self.timeline = ObjectTimeline()
+            self.timeline.rebuild(self.graph.get_nodes(self.graph.all_ids()))
 
         # Always create own pipelines bound to own stores
         self._images = ImageStore()
@@ -420,8 +420,14 @@ if _MCP_AVAILABLE:
             else:
                 summary = payload.get("summary_zh") or payload.get("summary", "")
                 if kind == "scene":
-                    objects = (payload.get("spatial_data") or {}).get("objects", [])
-                    labels = [f"{o['label']} ({o['obj_id']})" for o in objects if o.get("obj_id")]
+                    spatial = payload.get("spatial_data") or {}
+                    labels = []
+                    for obj in spatial.get("objects", []):
+                        if obj.get("obj_id"):
+                            label = f"{obj['label']} ({obj['obj_id']})"
+                            if spatial.get("origin") and all(isinstance(obj.get(k), (float, int)) for k in ("x", "y", "z")):
+                                label += f" @ {spatial['origin']} ({obj['x']:.2f}, {obj['y']:.2f}, {obj['z']:.2f})"
+                            labels.append(label)
                     if labels:
                         summary += " [" + ", ".join(labels) + "]"
                 notes = _safety_notes(payload)
@@ -656,6 +662,21 @@ if _MCP_AVAILABLE:
         if req_dict is None:
             return _json_error("Invalid JSON", ctx="ptdl_remember")
 
+        if not isinstance(req_dict, dict):
+            return _json_error("Expected an object", ctx="ptdl_remember")
+        messages = req_dict.get("message_ids", [])
+        if not isinstance(messages, list) or not all(isinstance(m, str) and m for m in messages):
+            return _json_error("Expected a list of message IDs", ctx="ptdl_remember")
+        if req_dict.get("discard_searches") is True:
+            session, task = req_dict.get("session_id"), req_dict.get("task_id", "")
+            ids = req_dict.get("plan_ids", [])
+            if not (isinstance(session, str) and session and isinstance(task, str)
+                    and isinstance(ids, list) and all(isinstance(p, str) and p for p in ids)
+                    and (task or ids)):
+                return _json_error("Expected session_id and task_id or plan_ids", ctx="ptdl_remember")
+            await asyncio.to_thread(_verification.discard, session, task, req_dict.get("plan_ids"), messages)
+            return _json_ok({"ok": True})
+
         query = req_dict.get("query")
         if not isinstance(query, str) or not query.strip():
             return _json_error("Missing required field: query", ctx="ptdl_remember")
@@ -665,7 +686,7 @@ if _MCP_AVAILABLE:
             plans = req_dict.get("plans")
             if not all(isinstance(s, str) and s.strip() for s in (session, task)):
                 return _json_error("Expected session_id and task_id", ctx="ptdl_remember")
-            if not isinstance(plans, list) or not plans or not all(
+            if not isinstance(plans, list) or (not plans and "final_text" not in req_dict) or not all(
                 isinstance(p, dict) and isinstance(p.get("plan_id"), str) and p["plan_id"]
                 and isinstance(p.get("rtdl_plan"), str) and p["rtdl_plan"]
                 and isinstance(p.get("description", ""), str) for p in plans
@@ -675,10 +696,9 @@ if _MCP_AVAILABLE:
                 if not isinstance(req_dict["final_text"], str):
                     return _json_error("Expected final_text string", ctx="ptdl_remember")
                 key = await asyncio.to_thread(_verification.save, session, task, query, plans,
-                                              req_dict["final_text"])
+                                              req_dict["final_text"], messages)
             else:
-                record = await asyncio.to_thread(_ptdl.record_execution, session, task, query, plans)
-                key = record["execution_id"]
+                key = await asyncio.to_thread(_verification.save_round, session, task, query, plans)
             return _json_ok({"ok": True, "execution_id": key})
 
         query = query.strip()
@@ -836,6 +856,17 @@ if _MCP_AVAILABLE:
                  start_ts, end_ts, len(tasks))
         return _json_ok({"tasks": tasks})
 
+    @_memory_svc.mcp("robonix/service/memory/list_mem_objects")
+    async def _mcp_list_mem_objects(msg: String) -> String:
+        """List distinct objects in saved scene memory. Send data="{}" for counts and the first page, or set label, limit (1–20) and after (previous next_after). Use obj_id with object_history for earlier observations."""
+        args = _parse_json(msg.data or "{}", ctx="list_mem_objects")
+        if not isinstance(args, dict):
+            return _json_error("Expected an object", ctx="list_mem_objects")
+        label, after, limit = args.get("label", ""), args.get("after", ""), args.get("limit", 8)
+        if not isinstance(label, str) or not isinstance(after, str) or type(limit) is not int:
+            return _json_error("Expected string label and after, and integer limit", ctx="list_mem_objects")
+        return _json_ok(await asyncio.to_thread(_graph.list_mem_objects, label, limit, after))
+
     @_memory_svc.mcp("robonix/service/memory/object_history")
     async def _mcp_object_history(msg: String) -> String:
         """Read one object's cross-time history or diff (design §2 ObjectTimeline).
@@ -861,32 +892,24 @@ if _MCP_AVAILABLE:
         { "obj_id": "…", "latest": {…}, "previous": {…}, "delta": {"dx","dy","dz","distance"} }
         """
         req_dict = _parse_json(msg.data, ctx="object_history")
-        if req_dict is None:
-            return _json_error("Invalid JSON", ctx="object_history")
+        if not isinstance(req_dict, dict):
+            return _json_error("Expected an object", ctx="object_history")
 
-        obj_id = (req_dict.get("obj_id") or "").strip()
-        if not obj_id:
+        obj_id = req_dict.get("obj_id")
+        if not isinstance(obj_id, str) or not obj_id.strip():
             return _json_error("Missing required field: obj_id", ctx="object_history")
+        obj_id = obj_id.strip()
 
-        op = (req_dict.get("op") or "history").strip().lower()
+        op = str(req_dict.get("op") or "history").strip().lower()
         if op not in ("history", "diff"):
             return _json_error("Invalid op: must be history | diff", ctx="object_history")
-
-        if op == "diff":
-            result = _timeline.diff(obj_id)
-            log.info("API object_history: diff obj_id=%r → %s",
-                     obj_id, "delta=%s" % result.get("delta") if result.get("delta") else "no delta")
-            return _json_ok(result)
 
         try:
             limit = max(0, int(req_dict.get("limit", 0)))
         except (TypeError, ValueError):
             return _json_error("Invalid limit", ctx="object_history")
 
-        hist = _timeline.history(obj_id, limit=limit)
-        log.info("API object_history: history obj_id=%r → %d snapshots",
-                 obj_id, len(hist))
-        return _json_ok({"obj_id": obj_id, "count": len(hist), "history": hist})
+        return _json_ok(await asyncio.to_thread(_graph.scene_object_history, obj_id, op, limit))
 
     @_memory_svc.mcp("robonix/service/memory/set_object_safety_note")
     async def _mcp_set_object_safety_note(msg: String) -> String:
@@ -949,6 +972,8 @@ if _MCP_AVAILABLE:
 
         typ = (req_dict.get("type") or "memory").strip().lower()
         if typ == "plan":
+            if req_dict.get("discard_searches"):
+                return _json_error("Discard requests belong to ptdl_remember", ctx="mem_remember")
             return await _mcp_ptdl_remember(msg)
         if typ == "memory":
             return await _mcp_remember(msg)
@@ -996,6 +1021,7 @@ if _MCP_AVAILABLE:
         trailing ``vlm_answer``.  With ``vlm_qa`` (default ON), the ambiguous
         results — not a fixed top-3 — are sent to the VLM together.
         """
+        started = time.time_ns()
         req_dict = _parse_json(msg.data, ctx="mem_search")
         if req_dict is None:
             # The planner sometimes sends the query as a bare string rather than
@@ -1007,6 +1033,8 @@ if _MCP_AVAILABLE:
             else:
                 return _json_error("Invalid JSON", ctx="mem_search")
 
+        if not isinstance(req_dict, dict) or not isinstance(req_dict.get("query", ""), str):
+            return _json_error("Expected a query string", ctx="mem_search")
         query = (req_dict.get("query") or "").strip()
         if not query:
             return _json_error("Missing required field: query", ctx="mem_search")
@@ -1067,10 +1095,24 @@ if _MCP_AVAILABLE:
                 return _json_error("Invalid time window", ctx="mem_search")
 
         safety_only = domain == "scene" and req_dict.get("safety_notes_only") is True
+        visual = req_dict.get("vlm_qa", True)
+        if not isinstance(visual, bool):
+            return _json_error("Expected boolean vlm_qa", ctx="mem_search")
+        sent, sources = [], []
+
+        async def finish(reply, note=""):
+            if not _DISABLE_PLAN_MEMORY and req_dict.get("session_id") and req_dict.get("call_id"):
+                evidence = dict(query=query, vlm_qa=visual, text=reply.data,
+                                images=[dict(sources[i], url=url) for i, url in sent])
+                if note:
+                    evidence["note"] = note
+                await asyncio.to_thread(_verification.searches.record, req_dict, evidence, started)
+            return reply
+
         if safety_only:
             matched = _graph.matching_safety_notes(query)
             if matched:
-                return _json_ok({"objects": matched})
+                return await finish(_json_ok({"objects": matched}))
         searcher = FusedSearch(
             graph=_graph, tags=_tags, vectors=_vectors,
             milvus=_milvus, ptdl=_ptdl, bge=_bge,
@@ -1084,15 +1126,16 @@ if _MCP_AVAILABLE:
             )
         except Exception as e:
             log.warning("API mem_search failed: %s: %s", type(e).__name__, e)
-            return _json_error(f"Search failed: {e}", ctx="mem_search")
+            return await finish(_json_error(f"Search failed: {e}", ctx="mem_search"), "Search failed")
 
         if safety_only:
-            return _json_ok({"objects": _graph.matching_safety_notes(query, result["results"])})
+            return await finish(_json_ok({"objects": _graph.matching_safety_notes(query, result["results"])}))
 
         # multi-image VLM answer over the ambiguous ("not much different")
         # hits; fall back to the top few when none are ambiguous.  Defaults to
         # ON — callers opt out by passing vlm_qa=false explicitly.
-        if req_dict.get("vlm_qa", True):
+        note = ""
+        if visual:
             image_paths: list = []
             contexts: list = []
             # vlm_qa only applies to results that carry an image (memory/scene
@@ -1113,7 +1156,6 @@ if _MCP_AVAILABLE:
                 node = _graph.get_node(int(doc))
                 if node is None:
                     continue
-                image_paths.extend(node.image_refs or [])
                 ctx = node.summary or ""
                 # Fold in object positions so "where is X" is answerable from
                 # memory context too, not only from the camera frame.  Safety
@@ -1125,11 +1167,18 @@ if _MCP_AVAILABLE:
                         for o in node.spatial_data.objects)
                     ctx = f"{ctx} [{objs}]" if ctx else objs
                 contexts.append(ctx)
+                refs = node.image_refs or []
+                image_paths.extend(refs)
+                for i, ref in enumerate(refs):
+                    stamp = node.frame_ts[i] if len(node.frame_ts) == len(refs) else None
+                    sources.append(dict(node_id=node.node_id, source_ref=ref, frame_ts=stamp,
+                                        observed_at=node.timestamp, description=ctx,
+                                        origin=node.spatial_data.origin if node.spatial_data else None))
             if image_paths or contexts:
                 try:
                     from .core.observe import vlm_answer_question
                     answer = await vlm_answer_question(
-                        query, image_paths, contexts, image_store=_images,
+                        query, image_paths, contexts, image_store=_images, sent_images=sent,
                     )
                     if answer:
                         result["vlm_answer"] = answer
@@ -1137,9 +1186,14 @@ if _MCP_AVAILABLE:
                     log.warning("API mem_search vlm_qa failed: %s: %s",
                                 type(e).__name__, e)
 
+            if not sent:
+                note = "No historical image was submitted for visual QA"
+            elif not result.get("vlm_answer"):
+                note = "Images were submitted for visual QA, but it returned no answer"
+
         log.info("API mem_search: query=%r domain=%s top_k=%d → %d results",
                  query[:80], domain, top_k, len(result["results"]))
-        return String(data=_compact_mem_search_text(result))
+        return await finish(String(data=_compact_mem_search_text(result)), note)
 
     @_memory_svc.on_init
     def _on_init(cfg):
@@ -1164,7 +1218,6 @@ if _MCP_AVAILABLE:
             nodes = [_graph.get_node(nid) for nid in _graph.all_ids()]
             nodes = [n for n in nodes if n is not None]
             _tags.rebuild(nodes)
-            _timeline.rebuild(nodes)
             vec_triples = [(n.node_id, n.embedding, n.summary) for n in nodes]
             _vectors.rebuild(vec_triples)
 

@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/service/memory/set_object_safety_note"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "Save a user-provided safety note for an identified scene object. Use an empty note to clear it."
+
+[mode]
+type = "rpc"

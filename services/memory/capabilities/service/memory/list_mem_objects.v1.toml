@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/service/memory/list_mem_objects"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "List objects in scene memory by label with a cursor. Use obj_id for object_history."
+
+[mode]
+type = "rpc"

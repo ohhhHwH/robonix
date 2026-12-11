@@ -19,6 +19,7 @@ subdirectories whose ``node_id`` is no longer in the graph.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -103,6 +104,17 @@ class ImageStore:
         rel = str(filepath.relative_to(self._root.parent.parent))
         log.info("image_store: wrote %s (%.1f KB)", rel, len(image_bytes) / 1024)
         return rel
+
+    def save_verification_image(self, execution_id, data, media_type):
+        directory = self._node_dir(execution_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(data).hexdigest()
+        ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}[media_type]
+        path = directory / f"{digest}.{ext}"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return {"ref": str(path.relative_to(self._root.parent.parent)), "sha256": digest, "media_type": media_type}
 
     def save_batch(self, node_id: int, images: List[bytes]) -> List[str]:
         """Save multiple frames for one node."""

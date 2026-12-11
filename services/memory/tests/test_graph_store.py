@@ -326,3 +326,20 @@ if __name__ == "__main__":
                         obj.teardown_method()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
+
+
+def test_scene_catalog_pages_latest_observations(tmp_path):
+    from memory_service.core.types import LogRecord, ObjectCoord, SpatialContext
+
+    graph = GraphStore(str(tmp_path))
+    for key, label, ts, tag in [("b", "cup", 2, "scene"), ("a", "plant", 7, "scene"),
+                                ("a", "seed", 2, "scene"), ("c", "desk", 9, "other")]:
+        graph.add_node(MemoryNode(raw_log=LogRecord(ts=ts, tag=tag), timestamp=ts,
+                                  spatial_data=SpatialContext([ObjectCoord(key, label, x=ts)], origin="map")))
+    page = graph.list_mem_objects(limit=1)
+    assert (page["total"], page["label_total"], page["next_after"]) == (2, 2, "a")
+    assert page["objects"][0]["label"] == "plant" and page["objects"][0]["x"] == 7
+    rest = graph.list_mem_objects(after="a")
+    assert rest["next_after"] is None and rest["objects"][0]["obj_id"] == "b"
+    assert graph.list_mem_objects(label="PLANT")["total"] == 1
+    assert graph.scene_object_history("a", "history", 0)["count"] == 2

@@ -371,3 +371,60 @@ if __name__ == "__main__":
                         obj.teardown_method()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
+
+
+def test_mcp_search_archives_only_submitted_images_and_the_exact_reply(monkeypatch, tmp_path):
+    import base64
+    import json
+    from pathlib import Path
+    import httpx
+    import pytest
+    from memory_service import service
+    from memory_service.core import observe, verification
+    from memory_service.storage.image_store import ImageStore
+    from memory_service.storage.ptdl_store import PtdlStore
+
+    if not service._MCP_AVAILABLE:
+        pytest.skip("requires generated MCP types")
+    svc = MemoryService(data_dir=str(tmp_path / "graph"))
+    images = ImageStore(str(tmp_path / "data/images"))
+    store = PtdlStore(str(tmp_path / "plan.json"))
+    worker = verification.GoalVerification(store, images, lambda: (b"current", 88))
+    for name, value in dict(_graph=svc.graph, _images=images, _tags=svc.tags, _vectors=svc.vectors,
+                            _ptdl=store, _milvus=None, _bge=None, _verification=worker,
+                            _DISABLE_PLAN_MEMORY=False).items():
+        monkeypatch.setattr(service, name, value)
+    asyncio.run(svc.remember("seed", "seed", LogRecord(ts=9, level="info", tag="scene", msg="red cup"),
+                             spatial=SpatialContext([ObjectCoord("cup-1", "cup")], origin="map")))
+    node = svc.graph.get_node(svc.graph.all_ids()[0])
+    node.image_refs = [images.save(node.node_id, b"\x89PNG"+bytes([i])) for i in range(5)]
+    node.frame_ts = [10, 11, 12, 13, 14]
+    (Path(images.root).parent.parent / node.image_refs[1]).unlink()
+    monkeypatch.setattr(observe, "_vlm_config", lambda: dict(base_url="http://localhost/v1",
+                        requires_key=False, api_key="", model="fixture"))
+    requests = []
+
+    async def endpoint(self, request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(503)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", endpoint)
+    scope = dict(session_id="S", plan_id="P", call_id="P:1", domain="scene", query="cup", routes=["keyword"])
+    def call(options):
+        reply = asyncio.run(service._mcp_mem_search(service.String(data=json.dumps(options))))
+        return reply.data
+    text = call(dict(scope, vlm_qa=False))
+    assert not requests
+    visual = call(scope)
+    assert len(requests) == 1
+    parts = requests[0]["messages"][0]["content"]
+    submitted = [base64.b64decode(p["image_url"]["url"].split(",")[1]) for p in parts if p["type"] == "image_url"]
+    assert len(submitted) == 3
+    for ref in node.image_refs:
+        (Path(images.root).parent.parent / ref).unlink(missing_ok=True)
+    key = worker.save("S", "T", "Which cup?", [{"plan_id":"P"}], "Red")
+    archive = store.get_by_query_key(key)["verification_evidence"]
+    assert [t["text"] for t in archive["texts"]] == [text, visual]
+    assert archive["texts"][1]["note"].startswith("Images were submitted")
+    assert [images.read_bytes_by_ref(i["ref"]) for i in archive["images"][1:]] == submitted
+    assert [i["sources"][0]["frame_ts"] for i in archive["images"][1:]] == [10, 12, 13]

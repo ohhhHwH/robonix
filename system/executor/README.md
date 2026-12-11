@@ -4,6 +4,8 @@ Executes Pilot's RTDL plans: validates input, schedules `sequence` / `parallel`
 nodes, evaluates `if` / `repeat` / `while`, and runs each `do` capability call. External calls resolve through Atlas
 and use MCP; builtin capabilities run in-process.
 
+When dispatching `mem_search`, Executor adds the runtime session, plan and call IDs after evaluating RTDL variables. Memory uses these IDs to associate the search with the planning task.
+
 ## Build and run
 
 From the repository root, with Atlas running:

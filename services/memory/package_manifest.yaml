@@ -44,5 +44,9 @@ capabilities:
     transport: mcp
   - name: robonix/service/memory/mem_search
     transport: mcp
+  - name: robonix/service/memory/list_mem_objects
+    transport: mcp
+  - name: robonix/service/memory/object_history
+    transport: mcp
   - name: robonix/service/memory/set_object_safety_note
     transport: mcp

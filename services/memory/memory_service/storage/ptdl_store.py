@@ -221,7 +221,7 @@ class PtdlStore:
             return []
 
         entries = [e for e in self._entries if not replay_only or
-                   (e.get("execution_id") and e.get("goal_status") == "achieved")]
+                   (e.get("execution_id") and e.get("goal_status") == "achieved" and e.get("plans"))]
         q = query.strip()
         exact = sorted((e for e in entries if e["query"].strip() == q),
                        key=lambda e: e.get("timestamp_ns", 0), reverse=True)
@@ -345,7 +345,7 @@ class PtdlStore:
         return "exec-" + hashlib.sha1(identity.encode("utf-8")).hexdigest()
 
     @_locked
-    def record_execution(self, session_id, task_id, query, plans, final_text=None):
+    def record_execution(self, session_id, task_id, query, plans, final_text=None, **fields):
         key = self.execution_key(session_id, task_id)
         previous = self.get_by_query_key(key)
         if previous and "final_text" in previous:
@@ -357,7 +357,8 @@ class PtdlStore:
             children.update((p["plan_id"], p) for p in plans)
             record["plans"] = list(children.values())
         else:
-            record.update(plans=plans, final_text=final_text, verification_pending=False)
+            record.update(plans=plans, final_text=final_text, **fields)
+            record.setdefault("verification_pending", False)
         record["description"] = " / ".join(p.get("description", "") for p in record["plans"])
         self._recompute_counts(record)
         self._commit_execution(record)

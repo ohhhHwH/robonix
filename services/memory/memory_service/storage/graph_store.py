@@ -17,10 +17,12 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.types import CausalRelation, CausalEdge, MemoryNode, NodeType
+from .object_timeline import ObjectTimeline
 from . import _locked
 
 log = logging.getLogger("scribe_mem")
@@ -50,6 +52,7 @@ class GraphStore:
         self._lock = threading.RLock()
 
         self._nodes: Dict[int, MemoryNode] = {}
+        self._scene_timeline: Optional[ObjectTimeline] = None
         # adjacency: node_id -> set of child node_ids
         self._children: Dict[int, Set[int]] = {}
         # reverse: node_id -> set of parent node_ids
@@ -118,6 +121,43 @@ class GraphStore:
     def get_nodes(self, node_ids: List[int]) -> List[MemoryNode]:
         """Batch query nodes."""
         return [self._nodes[nid] for nid in node_ids if nid in self._nodes]
+
+    def _observations(self):
+        if self._scene_timeline is None:
+            self._scene_timeline = ObjectTimeline()
+            self._scene_timeline.rebuild(node for node in self._nodes.values() if node.is_scene)
+        return self._scene_timeline
+
+    @_locked
+    def scene_object_history(self, obj_id, op, limit):
+        timeline = self._observations()
+        if op == "diff":
+            return timeline.diff(obj_id)
+        history = timeline.history(obj_id, limit=limit)
+        return {"obj_id": obj_id, "count": len(history), "history": history}
+
+    @_locked
+    def list_mem_objects(self, label: str = "", limit: int = 8, after: str = "") -> dict:
+        """Page through each object's latest surviving scene observation."""
+        timeline = self._observations()
+        latest = {key: timeline.history(key, limit=1)[0] for key in timeline.obj_ids()}
+        label = label.strip().casefold()
+        matches = sorted(key for key, obj in latest.items() if not label or label in {
+            obj[k].casefold() for k in ("label", "label_en", "label_zh") if obj[k]})
+        remaining = [key for key in matches if key > after]
+        page = remaining[:max(1, min(limit, 20))]
+        objects = []
+        for key in page:
+            obj = latest[key]
+            node = self._nodes[obj["node_id"]]
+            objects.append(dict(obj, origin=node.spatial_data.origin, has_image_ref=bool(node.image_refs)))
+        result = dict(total=len(matches), objects=objects, next_after=page[-1] if len(remaining) > len(page) else None)
+        if not label and not after:
+            counts = Counter(obj["label"] for obj in latest.values() if obj["label"])
+            result.update(label_total=len(counts), label_counts=[
+                {"label": name, "count": count}
+                for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:32]])
+        return result
 
     @_locked
     def update_node(self, node_id: int, node: MemoryNode) -> None:
@@ -413,6 +453,7 @@ class GraphStore:
 
     def _persist(self) -> None:
         """Flush nodes and edges to the JSON fallback + MongoDB."""
+        self._scene_timeline = None
         nodes_data = []
         for n in self._nodes.values():
             d = n.to_dict()

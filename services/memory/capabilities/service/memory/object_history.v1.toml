@@ -1,0 +1,9 @@
+[contract]
+id = "robonix/service/memory/object_history"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "Read the observation history or position change for one scene object by obj_id."
+
+[mode]
+type = "rpc"

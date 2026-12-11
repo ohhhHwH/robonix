@@ -288,6 +288,11 @@ class MemoryNode:
     access_count: int = 0
     version: int = 1                # optimistic lock
 
+    @property
+    def is_scene(self) -> bool:
+        return (self.node_type in (NodeType.OBJECT_OBSERVATION, NodeType.PATH_SEGMENT, NodeType.PLACE)
+                or bool(self.raw_log and self.raw_log.tag == "scene"))
+
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {}
         d["node_id"] = self.node_id

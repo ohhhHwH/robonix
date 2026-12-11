@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, Iterable, List, Set
 
 from ..core.types import MemoryNode, ObjectCoord
 
@@ -102,7 +102,7 @@ class ObjectTimeline:
 
     # ── Rebuild ────────────────────────────────────────────────────────
 
-    def rebuild(self, nodes: List[MemoryNode]) -> None:
+    def rebuild(self, nodes: Iterable[MemoryNode]) -> None:
         """Recompute the whole index from nodes (like ``TagIndex.rebuild``)."""
         self._entries.clear()
         for node in nodes:
@@ -110,7 +110,9 @@ class ObjectTimeline:
                 continue
             for coord in node.spatial_data.objects:
                 if coord.obj_id:
-                    self.record(coord.obj_id, node.node_id, coord, node.timestamp)
+                    self._entries[coord.obj_id].append((node.timestamp, node.node_id, coord))
+        for snapshots in self._entries.values():
+            snapshots.sort(key=lambda snapshot: snapshot[:2])
 
     # ── Internal ───────────────────────────────────────────────────────
 
@@ -121,6 +123,8 @@ class ObjectTimeline:
             "node_id": node_id,
             "timestamp": ts,
             "label": coord.label,
+            "label_en": coord.label_en,
+            "label_zh": coord.label_zh,
             "x": coord.x,
             "y": coord.y,
             "z": coord.z,

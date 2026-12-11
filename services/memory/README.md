@@ -18,6 +18,8 @@ namespace — Pilot discovers both backends and the LLM chooses between them.
 | `robonix/service/memory/ptdl_retrieve` | Retrieve task records and verdicts. Set `replay_only` to select verified successes |
 | `robonix/service/memory/set_object_safety_note` | Set the handling note for an observed `obj_id`. An empty string clears it |
 | `robonix/service/memory/mem_search` | Use `domain="scene"`, `vlm_qa=false` and `safety_notes_only=true` to read object IDs, labels and notes |
+| `robonix/service/memory/list_mem_objects` | Page through current scene-memory objects by ID. Pass an empty JSON object for counts of the 32 most frequent labels and the total number of labels, or filter by a stored label and continue with `after=next_after`. Pages default to 8 objects and allow up to 20 |
+| `robonix/service/memory/object_history` | Read previous observations or the latest position change for one `obj_id` |
 
 ## Architecture
 
@@ -32,9 +34,11 @@ LogRecord ──[remember]──► MemoryNode
 
 Pilot sends the original question and executed trees under the same session and task IDs. The final save includes the ordered trees and the reply shown to the user. While saving, Memory requests a current camera frame and records its JPEG reference, camera timestamp in nanoseconds and SHA-256 digest. It uses the camera's MCP snapshot when available. Cameras that only expose a ROS 2 RGB stream require a local ROS installation and a reachable topic.
 
-The save returns once the evidence is stored. A Memory thread reads the two texts and the saved JPEG, then writes `goal_status` and `goal_reason` on that execution. The verdict is `achieved`, `failed` or `unknown`. A missing answer, unavailable image or two unsuccessful model calls produce `unknown`. Startup resumes unfinished records using their original evidence.
+Each executed `mem_search` contributes the text returned to Pilot. With `vlm_qa=true` (the default), Memory also retains the historical image bytes submitted for visual QA, their observation IDs and available frame timestamps. At task completion, including replies with no RTDL trees, Memory saves the current camera frame first and each distinct historical image in first-use order. `verification_evidence` holds the ordered references, digests and sources alongside the original question and final reply.
 
-MongoDB stores the frame in the owning `plan_tasks` document. File storage keeps the frame under `data/images/plans/<execution_id>/` and the record in `ptdl_store.json`. Repeating the question in another task creates a separate record.
+A background thread evaluates the saved evidence and writes `goal_status`, `goal_reason` and `verification_attempts` on the same execution. The model selects evidence appropriate to the question. Missing frames are identified in the request. An empty final reply or two unsuccessful model calls yield `unknown`. The worker resumes pending executions after restart.
+
+New verification images live under `MEMGRAPH_IMAGE_DIR/plans/<execution_id>/` and survive observation rotation. The plan record in MongoDB or `ptdl_store.json` links to those files. Memory can also read the original single-frame records. Temporary search results live in `AGENT_MEMORY_DIR/verification_searches.sqlite3`. Finalization and explicit cancellation clear the affected records. Temporary records expire after 24 hours without another search for the same scope.
 
 Safety notes follow `obj_id` across observations. Writes return the object ID, note and number of changed observations. Memory preserves explicit notes in `safety_notes.json` under `AGENT_MEMORY_DIR`.
 

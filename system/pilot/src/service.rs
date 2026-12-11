@@ -287,11 +287,32 @@ impl PilotServiceImpl {
         let Some(forest) = self.forests.lock().await.get(session_id).cloned() else {
             return 0;
         };
+        let Some(state) = self.task_states.lock().await.get(session_id).cloned() else {
+            return 0;
+        };
+        let Ok(tasks) = state.try_lock() else {
+            return 0;
+        };
         let Ok(mut forest) = forest.try_lock() else {
             return 0;
         };
         match build_executor_conn(self.atlas.clone(), &self.provider_id).await {
-            Ok(mut executor) => forest.cancel_running(&mut executor).await,
+            Ok(mut executor) => {
+                let stopped = forest.cancel_running(&mut executor).await;
+                if stopped > 0 {
+                    forest
+                        .discard_searches(
+                            &tasks,
+                            tasks.messages.len(),
+                            true,
+                            session_id,
+                            &executor,
+                            &mut self.atlas.clone(),
+                        )
+                        .await;
+                }
+                stopped
+            }
             Err(error) => {
                 error!("[pilot] cannot reach Executor to stop session {session_id}: {error:#}");
                 0
@@ -560,6 +581,8 @@ impl RobonixSystemPilot for PilotServiceImpl {
             let mut tasks = task_state_arc.lock().await;
             let mut transcript = transcript_arc.lock().await;
             let mut forest = forest_arc.lock().await;
+            let messages_from = tasks.messages.len();
+            let interrupted = term_signal.clone();
             let result = planner::run_turn(
                 &task,
                 &mut history,
@@ -584,6 +607,19 @@ impl RobonixSystemPilot for PilotServiceImpl {
                 forest.cancel_running(&mut executor).await;
             }
             let result = result.and_then(|()| archive_result.map_err(anyhow::Error::from));
+            let aborted = *interrupted.borrow();
+            if result.is_err() || aborted {
+                forest
+                    .discard_searches(
+                        &tasks,
+                        messages_from,
+                        aborted,
+                        &session_id,
+                        &executor,
+                        &mut atlas_for_turn,
+                    )
+                    .await;
+            }
             if let Err(e) = result {
                 error!("[pilot] turn error for session '{session_id}': {e:#}");
                 let _ = tx.send(Err(Status::internal(e.to_string()))).await;

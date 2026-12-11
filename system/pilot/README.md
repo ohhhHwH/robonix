@@ -265,7 +265,7 @@ The `[pilot/rtdl]` plan tree logs include repeat counts, while limits, condition
 
 ## Task memory and exact-query replay
 
-Pilot submits each completed RTDL tree to Memory with its session ID, task ID and original request. When the task closes, Pilot submits the trees in dispatch order and the same final reply it sends to the user. An ongoing task can ask for clarification across turns before this final save. Memory takes the end-of-task picture and writes the verdict asynchronously.
+Pilot submits each completed RTDL tree to Memory with its session ID, task ID and original request. When the task closes, Pilot submits the trees in dispatch order and the same final reply it sends to the user. An ongoing task can ask for clarification across turns before this final save. Replies with no RTDL trees also pass through the final save. Memory captures the current frame, attaches the task’s recalled evidence and writes the verdict asynchronously. Pilot keeps direct safety lookups scoped to their task and reports interrupted work to Memory.
 
 With `ROBONIX_MEMORY_REPLAY_ENABLED` enabled (the default), a new task can replay an exact query whose execution Memory marked `achieved`. Pilot preserves the executed sequence, including earlier failed trees that led to a verified recovery. Replayed start calls bind their new run IDs into subsequent status and cancel calls. A newly failed step that previously succeeded stops dependent work after the existing navigation retry. The replay produces a new execution record and goes through the same final save. Set `ROBONIX_MEMORY_REPLAY_ENABLED=0` to force planning.
 

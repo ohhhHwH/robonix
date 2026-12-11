@@ -1,0 +1,10 @@
+[contract]
+id = "robonix/service/memory/ptdl_remember"
+version = "1"
+kind = "service"
+idl = "memgraph/srv/MemoryJson.srv"
+description = "Save completed RTDL trees and the final Pilot reply for one execution."
+llm_callable = false
+
+[mode]
+type = "rpc"

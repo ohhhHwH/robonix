@@ -31,9 +31,6 @@ RRF_K = 60
 # Routes enabled by default (llm is expensive and opt-in).
 DEFAULT_ROUTES = ("vector", "keyword", "tag", "causal")
 
-# node_type values that belong to the "scene" domain.
-_SCENE_NODE_TYPES = {"object_observation", "path_segment", "place"}
-
 
 # ── Pure fusion ─────────────────────────────────────────────────────────
 
@@ -298,10 +295,9 @@ class FusedSearch:
                 node = self._graph.get_node(nid)
                 if node is None:
                     continue
-                nt = node.node_type.value if node.node_type else ""
-                if domain == "scene" and nt not in _SCENE_NODE_TYPES:
+                if domain == "scene" and not node.is_scene:
                     continue
-                if domain == "memory" and nt in _SCENE_NODE_TYPES:
+                if domain == "memory" and node.is_scene:
                     continue
                 if start_ts and node.timestamp < start_ts:
                     continue
@@ -456,8 +452,7 @@ class FusedSearch:
             node = self._graph.get_node(int(doc_id))
             if node is None:
                 return None
-            nt = node.node_type.value if node.node_type else ""
-            kind = "scene" if nt in _SCENE_NODE_TYPES else "memory"
+            kind = "scene" if node.is_scene else "memory"
             d = node.to_dict()
             for k in ("embedding", "image_refs", "frame_ts",
                       "depth_refs", "video_clip_refs"):

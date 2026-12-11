@@ -28,7 +28,7 @@ from robonix_api.llm import (
     resolve_from_env,
 )
 
-from ..storage.image_store import _DEFAULT_IMAGE_ROOT
+from ..storage.image_store import ImageStore
 from .types import ObjectCoord
 
 log = logging.getLogger("scribe_mem")
@@ -187,6 +187,7 @@ async def vlm_answer_question(
     node_contexts: List[str] | None = None,
     image_root: str = "",
     image_store=None,
+    sent_images=None,
 ) -> Optional[str]:
     """Send user query + node context + stored images to VLM, return answer.
 
@@ -208,31 +209,36 @@ async def vlm_answer_question(
 
     # Load images (lazy: Mongo markers resolve through ImageStore, else disk).
     content_parts: List[Dict[str, Any]] = []
-    root = Path(image_root) if image_root else Path(_DEFAULT_IMAGE_ROOT).parent.parent
+    if image_store is None and not image_root:
+        image_store = ImageStore()
+    root = Path(image_root).resolve()
 
-    for rel_path in image_paths[:VLM_QA_MAX_IMAGES]:
-        img_bytes: Optional[bytes] = None
-        if image_store is not None and rel_path.startswith("mongo:"):
-            img_bytes = image_store.read_bytes_by_ref(rel_path)
-        if img_bytes is None:
-            abs_path = root / rel_path
-            if not abs_path.exists():
-                log.debug("vlm_qa: image not found: %s", abs_path)
-                continue
-            try:
-                img_bytes = abs_path.read_bytes()
-            except Exception as e:
-                log.warning("vlm_qa: failed to read image %s: %s", abs_path, e)
-                continue
-
-        img_b64 = base64.b64encode(img_bytes).decode("ascii")
-        # Detect format: marker refs are Mongo JPEGs; disk paths use extension.
-        suffix = Path(rel_path).suffix.lower()
-        mime = "jpeg" if suffix in (".jpg", ".jpeg") else "png"
-        content_parts.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/{mime};base64,{img_b64}"},
-        })
+    submitted = []
+    for index, ref in enumerate(image_paths[:VLM_QA_MAX_IMAGES]):
+        try:
+            if image_store is not None:
+                data = image_store.read_bytes_by_ref(ref)
+            else:
+                path = (root / ref).resolve()
+                data = path.read_bytes() if path.is_relative_to(root.resolve()) and path.is_file() else None
+        except OSError as exc:
+            log.warning("could not read memory image %s: %s", ref, exc)
+            continue
+        if not data:
+            continue
+        if data.startswith(b"\xff\xd8"):
+            media_type = "image/jpeg"
+        elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            media_type = "image/webp"
+        elif data.startswith((b"GIF87a", b"GIF89a")):
+            media_type = "image/gif"
+        elif data.startswith(b"\x89PNG") or not ref.lower().endswith((".jpg", ".jpeg")):
+            media_type = "image/png"
+        else:
+            media_type = "image/jpeg"
+        url = f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+        content_parts.append({"type": "image_url", "image_url": {"url": url}})
+        submitted.append((index, url))
 
     # Build text prompt with memory context + user question
     text_prompt = _VLM_QA_PROMPT
@@ -242,15 +248,9 @@ async def vlm_answer_question(
             text_prompt += f"\n  [{i}] {ctx}"
     text_prompt += f"\n\nUser question: {query}"
 
-    # If no images, still try to answer from memory context alone
-    if not content_parts:
-        if not node_contexts:
-            log.debug("vlm_qa: no images and no context")
-            return None
-        # VLM text-only: answer from memory context
-        content_parts.append({"type": "text", "text": text_prompt})
-    else:
-        content_parts.append({"type": "text", "text": text_prompt})
+    if not content_parts and not node_contexts:
+        return None
+    content_parts.append({"type": "text", "text": text_prompt})
 
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -268,6 +268,8 @@ async def vlm_answer_question(
             async with httpx.AsyncClient(
                 timeout=30.0, transport=_vlm_transport(url, httpx.AsyncHTTPTransport)
             ) as client:
+                if sent_images is not None:
+                    sent_images.extend(submitted)
                 r = await client.post(url, json=body, headers=headers)
             call.finish(r)
             if r.status_code >= 400:

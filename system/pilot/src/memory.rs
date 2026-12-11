@@ -381,7 +381,11 @@ async fn call_memory(
     let id = Uuid::new_v4().to_string();
     let plan = single_call_plan(
         id.clone(),
-        format!("memory-{id}"),
+        payload
+            .get("session_id")
+            .and_then(|s| s.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("memory-{id}")),
         0,
         CapabilityCall {
             call_id: id,
@@ -413,8 +417,9 @@ async fn call_memory(
 }
 
 /// Object notes must reach the planner before it dispatches any matching action.
-pub async fn object_safety_notes(
-    query: &str,
+pub(crate) async fn object_safety_notes(
+    message: &crate::tasks::UserMessage,
+    session: &str,
     executor: &ExecutorConn,
     target: Option<(String, String)>,
 ) -> anyhow::Result<String> {
@@ -427,7 +432,8 @@ pub async fn object_safety_notes(
             executor.graph.clone(),
             target,
             serde_json::json!({
-                "query": query, "domain": "scene", "vlm_qa": false, "safety_notes_only": true
+                "query": message.text, "session_id": session, "task_id": message.task, "message_id": message.id,
+                "domain": "scene", "vlm_qa": false, "safety_notes_only": true
             }),
         ),
     )

@@ -16,6 +16,29 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 
+/// Add runtime ownership after RTDL variables have resolved to a MemoryJson string.
+fn scope_memory_search(args: &mut serde_json::Value, session: &str, plan: &str, call: &str) {
+    let Some(raw) = args.get("data").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let mut data = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(data)) => data,
+        Err(_) if !raw.trim_start().starts_with(['{', '[']) => {
+            serde_json::Map::from_iter([("query".into(), raw.into())])
+        }
+        _ => return,
+    };
+    // Pilot's direct task lookup uses its own one-call plan. RTDL trees bind to tasks at save.
+    if plan != call || data.get("safety_notes_only").and_then(|v| v.as_bool()) != Some(true) {
+        data.remove("task_id");
+        data.remove("message_id");
+    }
+    data.insert("session_id".into(), session.into());
+    data.insert("plan_id".into(), plan.into());
+    data.insert("call_id".into(), call.into());
+    args["data"] = serde_json::Value::Object(data).to_string().into();
+}
+
 /// Scheduling progress for one node, separating immediate and verified outcomes.
 #[derive(Default)]
 struct Execution {
@@ -304,6 +327,8 @@ impl PlanScheduler {
                 let atlas = self.atlas.clone();
                 let provider_id = self.provider_id.clone();
                 let runtime = self.runtime.clone();
+                let search_session = (call.contract_id == "robonix/service/memory/mem_search")
+                    .then(|| self.input.plan().session_id.clone());
                 let verification = self.verification.clone();
                 let tx = self.tx.clone();
                 self.tasks.spawn(async move {
@@ -333,7 +358,17 @@ impl PlanScheduler {
                         serde_json::from_str(&call.args_json).expect("validated args");
                     let vars = runtime.context(&ctx.plan_id).await.snapshot().await;
                     match crate::expression::eval_value(&args, &vars) {
-                        Ok(value) => call.args_json = value.to_string(),
+                        Ok(mut value) => {
+                            if let Some(session) = search_session {
+                                scope_memory_search(
+                                    &mut value,
+                                    &session,
+                                    &ctx.plan_id,
+                                    &call.call_id,
+                                );
+                            }
+                            call.args_json = value.to_string();
+                        }
                         Err(error) => {
                             rtdl_events::send_node_failure(
                                 &tx,
@@ -596,6 +631,28 @@ mod scheduling_tests {
     fn reserve_address() -> SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
         listener.local_addr().expect("reserved address")
+    }
+
+    #[test]
+    fn resolved_memory_search_uses_runtime_ids() {
+        use serde_json::json;
+        let vars = std::collections::HashMap::from([("words".into(), json!("card"))]);
+        let mut args =
+            crate::expression::eval_value(&json!({"data":{"var":"words"}}), &vars).unwrap();
+        scope_memory_search(&mut args, "S", "p", "p:0");
+        let body: serde_json::Value = serde_json::from_str(args["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"query":"card", "session_id":"S", "plan_id":"p", "call_id":"p:0"})
+        );
+        let mut args = json!({"data":json!({"query":"cup","vlm_qa":false,"task_id":"wrong",
+            "session_id":"old","call_id":"old"}).to_string()});
+        scope_memory_search(&mut args, "S2", "p2", "p2:0");
+        let body: serde_json::Value = serde_json::from_str(args["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"query":"cup","vlm_qa":false,"session_id":"S2","plan_id":"p2","call_id":"p2:0"})
+        );
     }
 
     /// A sequence uses the same verification policy inside and outside a loop.

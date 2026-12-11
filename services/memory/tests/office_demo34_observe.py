@@ -19,18 +19,24 @@ def emit(kind, **fields):
 def fingerprint(body, questions):
     request = json.loads(body)
     messages = request.get("messages", [])
-    if len(messages) != 2 or not str(messages[0].get("content")).startswith("Judge whether the requested physical goal"):
+    if len(messages) != 2 or messages[0].get("role") != "system":
         return
     parts = messages[1]["content"]
-    pair = json.loads(next(p["text"] for p in parts if p["type"] == "text"))
-    if pair.get("query") not in questions:
+    if not isinstance(parts, list) or not parts or parts[0].get("type") != "text":
         return
-    url = next(p["image_url"]["url"] for p in parts if p["type"] == "image_url")
-    if url.startswith("data:image/jpeg;base64,"):
-        jpeg = base64.b64decode(url.partition(",")[2], validate=True)
-        return dict(model=request["model"], query=pair["query"],
-                    answer_sha256=hashlib.sha256(pair["final_text"].encode()).hexdigest(),
-                    image_sha256=hashlib.sha256(jpeg).hexdigest(), jpeg_bytes=len(jpeg))
+    pair = json.loads(parts[0]["text"])
+    if not isinstance(pair, dict) or pair.get("query") not in questions or not isinstance(pair.get("final_text"), str):
+        return
+    hashes = []
+    for part in parts:
+        if part["type"] == "image_url":
+            header, _, encoded = part["image_url"]["url"].partition(",")
+            if not header.startswith("data:image/") or not header.endswith(";base64"):
+                return
+            hashes.append(hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest())
+    return dict(model=request["model"], query=pair["query"], searches=pair.get("searches"),
+                answer_sha256=hashlib.sha256(pair["final_text"].encode()).hexdigest(),
+                image_hashes=hashes, image_sha256=hashes[0] if hashes else None)
 
 
 def observe_goal_port(port, questions):

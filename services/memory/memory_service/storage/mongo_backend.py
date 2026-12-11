@@ -33,9 +33,8 @@ DEFAULT_DB = "robonix_memory"
 # BSON subtype for generic binary (RGB JPEG frames).
 _BINARY_SUBTYPE = 0
 
-# Default projection: exclude the heavy fields that are loaded lazily
-# (design doc §6) — image BSON Binary and per-frame timestamps.
-_NODE_PROJECTION = {"images": 0, "frame_ts": 0}
+# Binary images are loaded only when a caller needs their bytes.
+_NODE_PROJECTION = {"images": 0}
 
 
 def _mongo_image_marker(node_id: int | str, index: int) -> str:

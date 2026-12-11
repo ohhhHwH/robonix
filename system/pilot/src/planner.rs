@@ -219,6 +219,7 @@ async fn apply_task_fields(
     history: &mut Vec<Message>,
     tx: &mpsc::Sender<Result<PilotEvent, tonic::Status>>,
     session_id: &str,
+    memory: &PlanMemory,
 ) -> (Option<String>, Option<String>) {
     let mut applied = Applied::default();
     let new_task = tasks.file_messages(&fields.messages, &mut applied);
@@ -248,6 +249,13 @@ async fn apply_task_fields(
     tasks.apply_updates(&fields.updates, new_task.as_deref(), &mut applied);
     tasks.answered();
     for id in &applied.changed {
+        if tasks
+            .tasks
+            .iter()
+            .any(|t| t.id == *id && t.status == tasks::SUPERSEDED)
+        {
+            memory.save(discard_task_searches(tasks, session_id, id));
+        }
         if let Some(record) = tasks.record(id) {
             history.push(Message::user(&record));
         }
@@ -421,6 +429,69 @@ impl Default for SessionForest {
 }
 
 impl SessionForest {
+    /// Drop searches for the interrupted turn's tasks and for canceled trees without an owner.
+    pub(crate) async fn discard_searches(
+        &self,
+        tasks: &TaskTable,
+        messages_from: usize,
+        cancel_forest: bool,
+        session: &str,
+        executor: &ExecutorConn,
+        atlas: &mut AtlasClient,
+    ) {
+        let mut owners: HashSet<&str> = tasks.messages[messages_from..]
+            .iter()
+            .map(|m| m.task.as_str())
+            .filter(|id| tasks.is_open(id))
+            .collect();
+        let mut unfiled = Vec::new();
+        for plan in self.trees.keys() {
+            if !cancel_forest && !self.kill_pending.contains(plan) {
+                continue;
+            }
+            match tasks.task_of_tree(plan) {
+                Some(task) if tasks.is_open(task) => {
+                    owners.insert(task);
+                }
+                None => unfiled.push(plan),
+                _ => {}
+            }
+        }
+        if owners.is_empty() && unfiled.is_empty() {
+            return;
+        }
+        let caps = match discovery::discover(atlas).await {
+            Ok(caps) => caps,
+            Err(err) => {
+                warn!("[pilot] could not discover Memory to discard searches: {err}");
+                return;
+            }
+        };
+        let Some((provider, cap)) = caps
+            .into_iter()
+            .find(|(_, cap)| cap.contract_id == "robonix/service/memory/ptdl_remember")
+        else {
+            return;
+        };
+        let target = (provider, cap.contract_id);
+        for task in owners {
+            memory::save_plan(
+                executor.graph.clone(),
+                target.clone(),
+                discard_task_searches(tasks, session, task),
+            );
+        }
+        if !unfiled.is_empty() {
+            memory::save_plan(
+                executor.graph.clone(),
+                target,
+                serde_json::json!({
+                    "discard_searches": true, "session_id": session, "plan_ids": unfiled
+                }),
+            );
+        }
+    }
+
     /// Cancel every task tree still running, as a stop from the user does when
     /// no turn is active, and return how many were asked to stop. Their
     /// `Completion` arrives later and is taken in by the next turn.
@@ -508,6 +579,11 @@ fn task_record(
     }))
 }
 
+fn discard_task_searches(tasks: &TaskTable, session: &str, task: &str) -> serde_json::Value {
+    serde_json::json!({"discard_searches": true, "session_id": session, "task_id": task,
+        "plan_ids": tasks.plan_ids(task), "message_ids": tasks.message_ids(task)})
+}
+
 fn completed_record(
     tasks: &TaskTable,
     session: &str,
@@ -524,11 +600,9 @@ fn completed_record(
         .filter(|tree| tree.task == task.id)
         .map(|tree| tree.saved_plan.as_ref())
         .collect::<Option<_>>()?;
-    if plans.is_empty() {
-        return None;
-    }
     let mut payload = task_record(tasks, session, &task.id, &plans)?;
     payload["final_text"] = text.into();
+    payload["message_ids"] = tasks.message_ids(owner).into();
     Some(payload)
 }
 
@@ -1287,6 +1361,16 @@ async fn run_replay_turn(
                 plan.plan_id = Uuid::new_v4().to_string();
             }
             plan.session_id = session_id.to_owned();
+            for (index, call) in plan
+                .nodes
+                .iter_mut()
+                .filter_map(|node| node.call.as_mut())
+                .enumerate()
+            {
+                if call.contract_id == "robonix/service/memory/mem_search" {
+                    call.call_id = format!("{}:{index}", plan.plan_id);
+                }
+            }
             let bound = bind_replay_run_ids(&mut plan, &run_ids);
             let description = plan
                 .nodes
@@ -2036,8 +2120,10 @@ pub async fn run_turn(
         memory::try_replay(&task.text, executor, search_memory_target).await
     };
     if !replay_plans.is_empty()
+        && let Some(message) = tasks.messages.last()
         && memory::object_safety_notes(
-            &task.text,
+            message,
+            &session_id,
             executor,
             initial_caps
                 .iter()
@@ -2229,21 +2315,20 @@ pub async fn run_turn(
             .iter()
             .find(|(_, cap)| cap.contract_id == "robonix/service/memory/mem_search")
             .map(|(id, cap)| (id.clone(), cap.contract_id.clone()));
-        let scene_query = tasks
-            .messages
-            .iter()
-            .filter(|m| tasks.is_open(&m.task))
-            .map(|m| m.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let safety_notes = if scene_query.is_empty() || skip_memory_prefetch(&scene_query) {
-            String::new()
-        } else {
-            memory::object_safety_notes(&scene_query, executor, scene_target).await.unwrap_or_else(|err| {
-                warn!("[pilot] scene safety notes unavailable: {err}");
-                "Object safety notes could not be read this round. Check scene memory before handling an object that needs special care.".into()
-            })
-        };
+        let mut safety_notes = String::new();
+        for message in tasks.messages.iter().filter(|m| tasks.is_open(&m.task)) {
+            if skip_memory_prefetch(&message.text) {
+                continue;
+            }
+            let notes = memory::object_safety_notes(message, &session_id, executor, scene_target.clone())
+                .await.unwrap_or_else(|err| {
+                    warn!("[pilot] scene safety notes unavailable: {err}");
+                    "Object safety notes could not be read this round. Check scene memory before handling an object that needs special care.".into()
+                });
+            if !notes.is_empty() {
+                safety_notes.push_str(&format!("\n{}: {notes}", message.task));
+            }
+        }
 
         let embodiment_block =
             crate::soma_context::fetch_runtime_prompt_block(atlas, consumer_id).await;
@@ -2470,7 +2555,7 @@ pub async fn run_turn(
                                 streamed_task = Some(apply_task_fields(
                                     &fields,
                                     Some((&live.plan.plan_id, &live.plan.nodes[0].description)),
-                                    tasks, history, tx, &session_id,
+                                    tasks, history, tx, &session_id, &plan_memory,
                                 ).await);
                             }
                             match submission {
@@ -2638,7 +2723,16 @@ pub async fn run_turn(
                     )))
                     .await;
             }
-            apply_task_fields(&task_fields, None, tasks, history, tx, &session_id).await;
+            apply_task_fields(
+                &task_fields,
+                None,
+                tasks,
+                history,
+                tx,
+                &session_id,
+                &plan_memory,
+            )
+            .await;
 
             forest.kill_pending.extend(targets.iter().cloned());
             let result = execute_meta_plan_op(executor, &meta_op).await;
@@ -2697,6 +2791,7 @@ pub async fn run_turn(
             history,
             tx,
             &session_id,
+            &plan_memory,
         )
         .await;
         let owner = streamed_task.and_then(|(_, owner)| owner).or(owner);
@@ -4031,6 +4126,17 @@ mod tests {
     }
 
     #[test]
+    fn final_reply_without_an_action_still_saves_the_question() {
+        let mut tasks = TaskTable::default();
+        tasks.receive("Where was the cup?");
+        tasks.tasks[0].status = super::tasks::DONE.into();
+        let record = super::completed_record(&tasks, "s", "T1", "By the window").unwrap();
+        assert_eq!(record["plans"], json!([]));
+        assert_eq!(record["query"], "Where was the cup?");
+        assert_eq!(record["final_text"], "By the window");
+    }
+
+    #[test]
     fn completed_record_pairs_the_exact_reply_with_its_dispatched_trees() {
         let mut tasks = TaskTable::default();
         tasks.receive(" Put the glass on the tray. ");
@@ -4048,7 +4154,7 @@ mod tests {
             record,
             json!({
                 "session_id":"session","task_id":owner,"query":" Put the glass on the tray. ",
-                "final_text":" Done. ","plans":[{"plan_id":"10"},{"plan_id":"2"}]
+                "final_text":" Done. ","message_ids":["m1","m2"],"plans":[{"plan_id":"10"},{"plan_id":"2"}]
             })
         );
         tasks.receive("Another task");

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MulanPSL-2.0
-# Usage: bash services/memory/tests/run_office_demo34.sh /path/to/new-batch [all|prepare|run|resume|stop]
+# Usage: bash services/memory/tests/run_office_demo34.sh /path/to/new-batch [all|prepare|run|resume|stop] [--demo4-only]
 set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -147,7 +147,7 @@ PY
 fi
 if [[ "$mode" != prepare ]]; then
     export MEMGRAPH_MONGO_URI="mongodb://$(cat "$batch/private/mongo.address")"
-    args=()
+    args=("${@:3}")
     if [[ "$mode" = resume ]]; then args+=(--resume); fi
     exec "$python" "$(dirname "$0")/run_office_demo34.py" "$batch" "${args[@]}"
 fi

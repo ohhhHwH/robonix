@@ -1,22 +1,90 @@
-"""Tests for the 10-minute photographic-memory time gate (design §5).
+"""Photographic-memory shot gating for the Scene Hook and VLM observer."""
 
-The gate lives in two places — the scene hook's dedup (``_find_existing_node``
-/ ``append_image_ref``) and the VLM observer's per-segment dedup.  Both share
-the same predicate: a re-observation of the same object+position within
-``SHOT_MIN_INTERVAL_NS`` of the previous shot is the same shot and is skipped;
-past that window the node is reused and a new frame is appended.
-
-We test the observer side here — it is the unit with a clean seam (``_call_vlm``
-and ``_post`` are monkeypatchable) and exercises the exact ``now - last_shot_ns
-<= SHOT_MIN_INTERVAL_NS`` decision that the hook handler mirrors.
-"""
-
+import asyncio
 import sys, os, time
+from dataclasses import replace
+
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import memory_service.vlm_observer as vlm_observer
 from memory_service.constants import SHOT_MIN_INTERVAL_NS, SHOT_MIN_INTERVAL_S
+from memory_service.core.remember import RememberPipeline
+from memory_service.core.types import LogRecord, ObjectCoord, RememberRequest, SpatialContext
+from memory_service.storage import text_index
+from memory_service.storage.graph_store import GraphStore
+from memory_service.storage.image_store import ImageStore
+from memory_service.storage.tag_index import TagIndex
+from memory_service.storage.vector_store import VectorStore
 from memory_service.vlm_observer import VLMObserver
+
+
+@pytest.fixture
+def scene_shots(tmp_path, monkeypatch):
+    graph = GraphStore(str(tmp_path / "graph"))
+    images = ImageStore(str(tmp_path / "data" / "images"))
+    index = text_index.TextIndex(str(tmp_path / "text_index.txt"))
+    monkeypatch.setattr(text_index, "get_text_index", lambda: index)
+    pipe = RememberPipeline(graph, TagIndex(), VectorStore(embedding_enabled=False), images)
+
+    def save(timestamp, *objects, origin="map"):
+        request = RememberRequest("scene-auto", "scene-auto", LogRecord(timestamp, "Info", "scene", "frame"),
+                                  spatial=SpatialContext(origin=origin, objects=list(objects)),
+                                  image_base64="ZnJhbWU=")
+        return asyncio.run(pipe.save_scene_shot(request)).node_id
+
+    return graph, images, save
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_frame_saves_each_new_id_once(scene_shots, tmp_path, reverse):
+    graph, images, save = scene_shots
+    plant = ObjectCoord("plant-A", "plant")
+    other_plant = replace(plant, obj_id="plant-B")
+    sofa = ObjectCoord("sofa-B", "sofa")
+    old = save(1, plant)
+    objects = [plant, other_plant, sofa, sofa]
+    if reverse:
+        objects.reverse()
+    new = save(2, *objects)
+    assert new != old
+    assert sorted(o.obj_id for o in graph.get_node(new).spatial_data.objects) == ["plant-B", "sofa-B"]
+    assert save(2, *reversed(objects)) == new
+    assert save(3, sofa) == new
+    assert graph.count() == 2 and images.count(old) == images.count(new) == 1
+    assert graph.set_object_safety_note("sofa-B", "Lift with two people") == 1
+    restored = GraphStore(str(tmp_path / "graph"))
+    assert restored.list_mem_objects("sofa")["objects"][0]["obj_id"] == "sofa-B"
+    assert {o.obj_id: o.safety_note for o in restored.get_node(new).spatial_data.objects} == {
+        "sofa-B": "Lift with two people", "plant-B": ""}
+
+
+def test_shared_frame_keeps_independent_shot_times_and_positions(scene_shots):
+    graph, images, save = scene_shots
+    sofa, door = ObjectCoord("s", "sofa"), ObjectCoord("d", "door")
+    old = save(10, sofa, door)
+    end = 10 + SHOT_MIN_INTERVAL_NS
+    assert save(end, door) == old
+    new = save(end + 1, door)
+    assert new != old and graph.get_node(old).timestamp == 10
+    assert images.count(old) == images.count(new) == 1
+    moved = save(end + 2, replace(door, x=3))
+    returned = save(end + 3, door)
+    assert len({old, new, moved, returned}) == 4
+    assert save(end + 2, replace(door, x=3)) == moved
+    assert save(end + 4, door, origin="world") != returned
+
+
+def test_anonymous_objects_match_only_when_unambiguous(scene_shots):
+    graph, _, save = scene_shots
+    cup = ObjectCoord("", "cup")
+    old = save(1, cup)
+    assert save(2, cup) == old
+    assert save(3, replace(cup, obj_id="named")) != old
+    ambiguous = save(4, cup, replace(cup, x=0.2))
+    assert len(graph.get_node(ambiguous).spatial_data.objects) == 2
+    assert save(5, cup) != ambiguous
 
 
 class TestShotGate:

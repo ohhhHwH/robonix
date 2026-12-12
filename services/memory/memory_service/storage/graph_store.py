@@ -21,11 +21,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ..core.types import CausalRelation, CausalEdge, MemoryNode, NodeType
+from ..core.types import CausalRelation, CausalEdge, MemoryNode, NodeType, ObjectCoord, SpatialContext
 from .object_timeline import ObjectTimeline
 from . import _locked
 
 log = logging.getLogger("scribe_mem")
+
+
+def _identity_and_grid(obj: ObjectCoord):
+    grid = (round(float(obj.x)), round(float(obj.y)))
+    return obj.obj_id or (obj.label, grid), grid
 
 
 class GraphStore:
@@ -121,6 +126,57 @@ class GraphStore:
     def get_nodes(self, node_ids: List[int]) -> List[MemoryNode]:
         """Batch query nodes."""
         return [self._nodes[nid] for nid in node_ids if nid in self._nodes]
+
+    @_locked
+    def match_scene_shot(
+        self, spatial: SpatialContext, timestamp: int, tag: str,
+    ) -> list[tuple[ObjectCoord, int, MemoryNode | None]]:
+        """Match each object if its most recent observation at capture time was in the same cell."""
+        keys = [_identity_and_grid(obj) for obj in spatial.objects]
+        wanted = Counter(key for key, _ in keys)
+        latest = {}
+        at_grid = dict.fromkeys(keys)
+        anonymous = Counter()
+        for node in self._nodes.values():
+            stored = node.spatial_data
+            if not stored or stored.origin != spatial.origin:
+                continue
+            if not node.is_scene and not (node.raw_log and node.raw_log.tag == tag):
+                continue
+            stamp = node.timestamp
+            if stamp > timestamp:
+                # A single-object node can contain later shots of the same location.
+                times = [*node.frame_ts, node.raw_log.ts if node.raw_log else 0]
+                stamp = max((t for t in times if isinstance(t, int) and 0 < t <= timestamp), default=0)
+                if not stamp:
+                    continue
+            rank = (stamp, node.node_id)
+            for obj in stored.objects:
+                key, grid = _identity_and_grid(obj)
+                if key not in wanted:
+                    continue
+                if not obj.obj_id:
+                    anonymous[key] += 1
+                latest[key] = max(rank, latest.get(key, rank))
+                pair = (key, grid)
+                if pair in at_grid:
+                    at_grid[pair] = max(rank, at_grid[pair] or rank)
+
+        matches = []
+        seen = set()
+        for obj, pair in zip(spatial.objects, keys):
+            key, _ = pair
+            if obj.obj_id and pair in seen:
+                continue
+            seen.add(pair)
+            rank = at_grid[pair]
+            identifiable = obj.obj_id or (obj.label and wanted[key] == anonymous[key] == 1)
+            if identifiable and rank is not None and rank == latest[key]:
+                stamp, node_id = rank
+                matches.append((obj, stamp, self._nodes[node_id]))
+            else:
+                matches.append((obj, 0, None))
+        return matches
 
     def _observations(self):
         if self._scene_timeline is None:

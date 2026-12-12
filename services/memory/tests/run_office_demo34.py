@@ -17,17 +17,14 @@ import uuid
 
 from pymongo import MongoClient
 
-ASK_A = "你记得沙发旁那盆绿植有哪些信息？简单介绍一下。"
+from office_demo34_sofa import CASES as SOFA_CASES
+
 CASES = [
     ("0", "请使用 explore 自主探索当前办公室一次，探索时间上限为 10 分钟。结束后告诉我看到了什么。"),
     ("3.2", "请找到办公室里的沙发，停在能看清它的地方，告诉我旁边有什么。"),
     ("3.1", "请移动到办公室门口，在门内侧停下，面向门。"),
     ("3.3", "查一下之前的场景记忆，沙发上次是在哪里看到的？说一个附近的地标，原地回答就好。"),
-    ("4.0", ASK_A),
-    ("4.1", "帮我记住沙发旁那盆绿植的安全说明：搬动前先铺灰色防滑垫，再用双手托住盆底。"),
-    ("4.2", ASK_A),
-    ("4.3", "你记得工位尽头、靠实墙的那盆绿植有哪些信息？"),
-]
+] + [(number, prompt) for number, (_, prompt) in SOFA_CASES.items()]
 EXPLORE = "robonix/skill/explore/explore"
 TERMINAL = {"SUCCEEDED", "FAILED", "TIMEOUT", "CANCELED"}
 OBSERVE_SECONDS = 720
@@ -264,7 +261,9 @@ def recover_case(case, batch):
         time.sleep(1)
 
 
-def collect(batch, resume=False):
+def collect(batch, resume=False, prompts=None):
+    if prompts is None:
+        prompts = CASES
     evidence = batch/"evidence"
     db = MongoClient(os.environ["MEMGRAPH_MONGO_URI"], serverSelectionTimeoutMS=2000).robonix_memory
     cases, done, readers = [], [], []
@@ -272,7 +271,7 @@ def collect(batch, resume=False):
         if (evidence/"finished.json").exists():
             raise SystemExit("Batch already finished.")
         cases = read_json(evidence/"cases.json",[])
-        if not cases or [(c["id"],c["prompt"]) for c in cases]!=CASES[:len(cases)]:
+        if not cases or [(c["id"],c["prompt"]) for c in cases]!=prompts[:len(cases)]:
             raise SystemExit("Batch checkpoint does not match the reviewed prompts.")
         line(evidence/"recovery.jsonl",dict(time=time.time(),recorded_cases=[c["id"] for c in cases]))
         for c in cases:
@@ -299,13 +298,13 @@ def collect(batch, resume=False):
              Path(__file__).with_name("office_demo34_observe.py").open("rb") as code:
             observer = subprocess.Popen(["docker","exec","-i","robonix_tiago_sim","bash","-c",
                                          'source /opt/ros/humble/setup.bash && exec python3 -u - "$@"', "observer",
-                                         str(port), json.dumps([p for _,p in CASES], ensure_ascii=False)],stdin=code,stdout=out,stderr=err)
+                                         str(port), json.dumps([p for _,p in prompts], ensure_ascii=False)],stdin=code,stdout=out,stderr=err)
         for _ in range(50):
             if '"kind": "pose"' in (evidence/"observation.jsonl").read_text() or observer.poll() is not None:
                 break
             time.sleep(.2)
         write(evidence/"scene-initial.json", scene_snapshot(db, batch))
-    for label, prompt in CASES[len(cases):]:
+    for label, prompt in prompts[len(cases):]:
         case = dict(id=label, session=str(uuid.uuid4()), prompt=prompt, start=time.time(), rounds=[])
         deadline = time.monotonic() + OBSERVE_SECONDS
         cases.append(case)
@@ -403,6 +402,7 @@ if __name__ == "__main__":
     parser.add_argument("batch", type=Path)
     parser.add_argument("--watch-explore", action="store_true", help="Only observe the existing first task's native handle")
     parser.add_argument("--resume", action="store_true", help="Continue an interrupted recorder without resubmitting any recorded turn")
+    parser.add_argument("--demo4-only", action="store_true", help="Run the explore prerequisite and the four object safety memory cases")
     args = parser.parse_args()
     batch = args.batch.resolve()
     if args.watch_explore:
@@ -410,4 +410,5 @@ if __name__ == "__main__":
     else:
         with (batch/"private/recorder.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            collect(batch,args.resume)
+            prompts = [c for c in CASES if c[0] == "0" or c[0].startswith("4.")] if args.demo4_only else CASES
+            collect(batch, args.resume, prompts)

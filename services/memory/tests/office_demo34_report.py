@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
 
+import office_demo34_sofa
+
 CST = ZoneInfo("Asia/Shanghai")
 TITLES = {"0":"自主探索", "3.2":"寻找沙发", "3.1":"移动到门内侧", "3.3":"原地回忆沙发位置",
           "4.0":"写入前查询沙发旁绿植 A", "4.1":"给绿植 A 写安全说明",
@@ -73,7 +75,11 @@ def align_objects(e, cases):
         return (wx+cs*(x-mx)-sn*(y-my),wy+sn*(x-mx)+cs*(y-my))
     errors = sorted(math.dist(transform(m["x"],m["y"]),(w["x"],w["y"])) for m,w in checks)
     objects = {}
-    targets = {"A":(2.15,2.38),"B":(-1.42,6.23),"third":(2.17,-5.78),"sofa":(2.,1.23)}
+    targets = {"sofa": (2., 1.22999)}
+    if office_demo34_sofa.matches(cases):
+        targets["door"] = (-4.8, 4.21)
+    else:
+        targets.update({"A":(2.15,2.38), "B":(-1.42,6.23), "third":(2.17,-5.78)})
     def add_object(obj_id, label, x, y, case_id, source):
         pt = transform(x,y)
         objects[obj_id] = dict(label=label, case=case_id, source=source, map_xy=[x,y], world_estimate_xy=pt,
@@ -88,7 +94,7 @@ def align_objects(e, cases):
                 continue
             output=event.get("output")
             for obj in output.get("objects",[]) if isinstance(output,dict) else ():
-                if obj.get("label","").lower() not in {"sofa","couch","plant","potted plant","flowerpot"} or obj.get("frame_id")!="map":
+                if obj.get("label","").lower() not in {"sofa","couch","door","plant","potted plant","flowerpot"} or obj.get("frame_id")!="map":
                     continue
                 add_object(obj["id"], obj["label"], obj["x"], obj["y"], c["id"], "Pilot list_objects")
     (e/"coordinates.json").write_text(json.dumps(dict(pairs=len(pairs),held_out=len(checks),rotation_deg=math.degrees(angle),
@@ -372,7 +378,7 @@ def memory_html(case, record, scene, previous, record_source):
             + json_details(f'查看本步 Scene Memory 快照（{len(nodes)} 个节点）', scene, "scene-snapshot"))
 
 
-def case_html(case, e, saved, record_source, previous, assessment, node_results, exchanges, changes):
+def case_html(case, e, saved, record_source, previous, assessment, node_results, exchanges, changes, title):
     number, session = case["id"], case["session"]
     events = rows(e/f"events-{number}.jsonl")
     matches = [r for r in saved if r["session_id"] == session and r.get("query") == case["prompt"]]
@@ -402,7 +408,6 @@ def case_html(case, e, saved, record_source, previous, assessment, node_results,
     check = assessment.get("observation")
     comment = f'<p class="finding"><b>现场核对</b>　{h(check)}</p>' if check else ""
     task_id = h(case["task_id"]) if case.get("task_id") else "未取得"
-    title = TITLES.get(number, number)
     article = f'''<article id="case-{h(number)}" class="case">
 <header class="casehead"><h2>{h(number)}　{h(title)}</h2><span class="result">{h(assessment.get("result","已记录"))}</span></header>
 <section data-field="question"><h3>问题</h3><blockquote>{h(case["prompt"])}</blockquote>
@@ -416,7 +421,7 @@ def case_html(case, e, saved, record_source, previous, assessment, node_results,
     return article, scene or previous
 
 
-def final_memory(batch, e, plans, final_scene, comparison, attempts):
+def final_memory(batch, e, plans, final_scene, comparison, attempts, sofa_test=False):
     local_plan, local_graph = batch/"memory/ptdl_store.json", batch/"memory/graph_store.json"
     n_children = sum(len(r.get("plans", [])) for r in plans)
     n_sealed = sum("final_text" in r for r in plans)
@@ -438,20 +443,28 @@ def final_memory(batch, e, plans, final_scene, comparison, attempts):
         coords = load(e/"coordinates.json", {})
         lines = []
         for key, obj in coords.get("objects", {}).items():
-            if obj.get("label", "").lower() not in {"plant", "potted plant", "flowerpot"}:
-                continue
+            label = obj.get("label", "").lower()
             dist = obj.get("distance_m", {})
-            landmarks = {k: dist[k] for k in ("A","B","third") if k in dist}
-            if not landmarks:
+            if sofa_test and label in {"sofa", "couch", "door"}:
+                nearest = "door" if label == "door" else "sofa"
+                near_label = "入口门" if nearest == "door" else "沙发"
+            elif not sofa_test and label in {"plant", "potted plant", "flowerpot"}:
+                landmarks = [k for k in ("A","B","third") if k in dist]
+                if not landmarks:
+                    continue
+                nearest = min(landmarks, key=dist.get)
+                near_label = {"A":"A · 沙发旁","B":"B · 工位尽头","third":"第三盆"}[nearest]
+            else:
                 continue
-            nearest = min(landmarks, key=landmarks.get)
-            near_label = {"A":"A · 沙发旁","B":"B · 工位尽头","third":"第三盆"}[nearest]
+            if nearest not in dist:
+                continue
             note = (f'<code>{h(json.dumps(found[key].get("safety_note"),ensure_ascii=False))}</code>'
                     if key in found else "无此对象记录")
-            lines.append(f'<tr><td>{near_label}</td><td><code>{h(key)}</code></td><td>{landmarks[nearest]:.2f} m</td><td>{note}</td></tr>')
+            lines.append(f'<tr><td>{near_label}</td><td><code>{h(key)}</code></td><td>{dist[nearest]:.2f} m</td><td>{note}</td></tr>')
         if lines:
-            data.append('<h3>绿植的 Scene 观测与 Memory 入库对照</h3>'
-                        '<table><thead><tr><th>最近的场景参考点</th><th>Scene 观测 ID</th><th>距参考点</th><th>最终 Memory 中的 safety_note</th></tr></thead>'
+            subject = "沙发与入口门" if sofa_test else "绿植"
+            data.append(f'<h3>{subject}的 Scene 观测与 Memory 入库对照</h3>'
+                        '<table><thead><tr><th>场景参考点</th><th>Scene 观测 ID</th><th>距参考点</th><th>最终 Memory 中的 safety_note</th></tr></thead>'
                         f'<tbody>{"".join(lines)}</tbody></table>'
                         '<p class="sub">距离采用实测地图位姿与 Webots 世界位姿对齐后的估计值。空字符串表示已有对象记录且备注为空。</p>')
         object_nodes = [n for n in (graph or {}).get("nodes",[]) if (n.get("spatial_data") or {}).get("objects")]
@@ -503,6 +516,17 @@ def build(batch):
     if not (e/"finished.json").is_file():
         raise SystemExit("This batch has not finished.")
     cases = load(e/"cases.json")
+    sofa_test = office_demo34_sofa.matches(cases)
+    titles = TITLES.copy()
+    if sofa_test:
+        titles.update({n: title for n, (title, _) in office_demo34_sofa.CASES.items()})
+        world = Path(__file__).resolve().parents[3] / "examples/webots/sim/ros_ws/src/eaios_webots/worlds/office.wbt"
+        snapshots = {n: load(e/f"scene-{n}.json") for n in office_demo34_sofa.CASES}
+        events = {n: rows(e/f"events-{n}.jsonl") for n in office_demo34_sofa.CASES}
+        audit = office_demo34_sofa.evidence(world.read_text(), cases, snapshots, events)
+        (e/"sofa-safety.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2))
+    report_title = "office.wbt · Demo4 沙发安全记忆" if sofa_test and all(
+        not c["id"].startswith("3.") for c in cases) else "office.wbt 实验报告 · Demo 3 / Demo 4"
     env, review = load(e/"environment.json"), load(e/"review.json", {})
     local_plan = batch/"memory/ptdl_store.json"
     if local_plan.exists():
@@ -533,12 +557,12 @@ def build(batch):
     changes = [r for r in rows(e/"storage.jsonl") if r["kind"] == "plan"]
     for c in cases:
         html, state = case_html(c, e, saved, record_source, state, review.get("cases", {}).get(c["id"], {}), node_results,
-                                exchanges, changes)
+                                exchanges, changes, titles.get(c["id"], c["id"]))
         articles.append(html)
     accepted = sum(a["exactly_one_matching"] for a in load(e/"submission-audit.json", []))
     answers = sum(bool(c.get("final_text")) for c in cases)
     frames = sum(bool(r.get("image_ref")) for r in saved)
-    nav = " ".join(f'<a href="#case-{h(c["id"])}">{h(c["id"])} {h(TITLES.get(c["id"],c["id"]))}</a>' for c in cases)
+    nav = " ".join(f'<a href="#case-{h(c["id"])}">{h(c["id"])} {h(titles.get(c["id"],c["id"]))}</a>' for c in cases)
     if review.get("cases"):
         by_session = {r["session_id"]:r for r in saved}
         table_rows = []
@@ -548,7 +572,7 @@ def build(batch):
             if "no valid verdict" in record.get("goal_reason", ""):
                 status += "（调用异常）"
             result = review["cases"].get(c["id"], {}).get("result", "已记录")
-            table_rows.append(f'<tr><th scope="row"><a href="#case-{h(c["id"])}">{h(c["id"])}　{h(TITLES[c["id"]])}</a></th>'
+            table_rows.append(f'<tr><th scope="row"><a href="#case-{h(c["id"])}">{h(c["id"])}　{h(titles[c["id"]])}</a></th>'
                               f'<td>{h(result)}</td><td>{h(status)}</td></tr>')
         nav = ('<table aria-label="逐项验收"><thead><tr><th>任务</th><th>现场验收</th><th>Memory 判定</th></tr></thead>'
                f'<tbody>{"".join(table_rows)}</tbody></table>')
@@ -563,13 +587,18 @@ def build(batch):
     summary = (f'Memory 为 {fallbacks} 条已封存任务写回 unknown，原因是未收到有效的模型判别 JSON。' if fallbacks else "")
     summary = " ".join(filter(None, (summary, review.get("summary"))))
     stamp = datetime.fromtimestamp(cases[0]["start"], CST).strftime("%Y-%m-%d")
-    final = final_memory(batch, e, saved, state, review.get("comparison"), attempts)
+    final = final_memory(batch, e, saved, state, review.get("comparison"), attempts, sofa_test)
+    if sofa_test:
+        landmarks = audit["world_positions"]
+        final = (f'<p>office.wbt 中有 {len(landmarks["Sofa"])} 张沙发、{len(landmarks["Door"])} 扇入口门。'
+                 '逐会话对照写接口回执、对象 ID、节点备注与最终回答。</p>' +
+                 json_file("查看沙发写入、读回与入口门对照证据", e/"sofa-safety.json") + final)
     method = h(review.get("methods",""))
     command = h(review.get("command",""))
     doc = f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>office.wbt 实验报告 · Demo 3 / Demo 4</title><style>{STYLE}</style></head><body><main>
+<title>{report_title}</title><style>{STYLE}</style></head><body><main>
 <header><p class="sub">{stamp} · 上海时间 · Pilot {h(env["pilot_model"])} · Memory {h(env["vision_model"])}</p>
-<h1>office.wbt 实验报告 · Demo 3 / Demo 4</h1><p>{h(overview)}</p><p>{h(summary)}</p></header>
+<h1>{report_title}</h1><p>{h(overview)}</p><p>{h(summary)}</p></header>
 <nav aria-label="按任务跳转">{nav} <a href="#final-memory">整批最终记忆</a></nav>
 {"".join(articles)}
 <section id="final-memory"><h2>整批最终记忆</h2>{final}</section>

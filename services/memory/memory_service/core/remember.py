@@ -14,11 +14,14 @@ Pipeline:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import time
+from dataclasses import replace
 from typing import List, Optional
 
+from ..constants import SHOT_MIN_INTERVAL_NS
 from ..storage.graph_store import GraphStore
 from ..storage.tag_index import TagIndex
 from ..storage.vector_store import VectorStore
@@ -249,6 +252,37 @@ class RememberPipeline:
         # Optional EN→ZH translator for summary_zh; absent in tests/standalone.
         self._translator = translator
 
+    def append_scene_image(self, node: MemoryNode, image_base64: str, timestamp: int) -> None:
+        node = replace(node, timestamp=timestamp)
+        if image_base64 and self._images is not None:
+            self._images.save(node.node_id, base64.b64decode(image_base64))
+            node.image_refs = self._images.list(node.node_id)
+            node.frame_ts = [*node.frame_ts, timestamp]
+        self._graph.update_node(node.node_id, node)
+
+    async def save_scene_shot(self, request: RememberRequest) -> RememberResponse:
+        spatial = request.spatial
+        if spatial is None or not spatial.objects:
+            return await self.execute(request)
+
+        timestamp = request.log_record.ts or time.time_ns()
+        matches = self._graph.match_scene_shot(spatial, timestamp, request.log_record.tag)
+        pending = [obj for obj, last_shot, node in matches
+                   if node is None or timestamp - last_shot > SHOT_MIN_INTERVAL_NS]
+        if not pending:
+            _, node_id = max((last_shot, node.node_id) for _, last_shot, node in matches)
+            log.info("scene_hook.dedup: node %d within shot gate — skipping", node_id)
+            return RememberResponse(node_id=node_id)
+
+        # Appending to a shared node would also refresh the other objects' timestamps.
+        if len(matches) == 1:
+            _, _, node = matches[0]
+            if node is not None and len(node.spatial_data.objects) == 1 and timestamp > node.timestamp:
+                self.append_scene_image(node, request.image_base64 or request.kv.get("image_base64", ""), timestamp)
+                return RememberResponse(node_id=node.node_id)
+
+        return await self.execute(replace(request, spatial=replace(spatial, objects=pending)))
+
     async def execute(self, request: RememberRequest) -> RememberResponse:
         """Execute the remember pipeline.
 
@@ -376,13 +410,12 @@ class RememberPipeline:
         # 5. Save image if provided (top-level image_base64 or kv fallback)
         img_b64 = request.image_base64 or request.kv.get("image_base64", "")
         if self._images and img_b64:
-            import base64 as _b64
             t_img = time.time()
             b64_len = len(img_b64)
             log.info("remember: decoding base64 image (%d chars) for node %d",
                      b64_len, node_id)
             try:
-                img_bytes = _b64.b64decode(img_b64)
+                img_bytes = base64.b64decode(img_b64)
                 saved_path = self._images.save(node_id, img_bytes)
                 node.image_refs = self._images.list(node_id)
                 # Persist image_refs to JSON — add_node() already wrote

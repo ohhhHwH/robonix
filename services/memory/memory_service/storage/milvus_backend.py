@@ -12,6 +12,7 @@ are already serialised by ``GraphStore``'s lock.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ class MilvusBackend:
         self._dim = dim
         self._client: Optional[Any] = None
         self._available = False
+        self._unremoved_grid_ids: set[str] = set()
         self._connect()
 
     def _connect(self) -> None:
@@ -145,6 +147,7 @@ class MilvusBackend:
                     "vector": list(vector),
                 }],
             )
+            self._unremoved_grid_ids.discard(str(doc_id))
         except Exception as e:  # noqa: BLE001 — Mongo is authoritative
             log.warning("milvus_backend: upsert %s failed: %s", doc_id, e)
 
@@ -153,8 +156,26 @@ class MilvusBackend:
             return
         try:
             self._client.delete(collection_name=COLLECTION, ids=[str(doc_id)])
+            self._unremoved_grid_ids.discard(str(doc_id))
         except Exception as e:  # noqa: BLE001
             log.warning("milvus_backend: delete %s failed: %s", doc_id, e)
+
+    def discard_pose_grid_vectors(self, node_ids: List[int]) -> None:
+        """Remove legacy vectors before they can occupy scene search results."""
+        if not self._available:
+            return
+        for start in range(0, len(node_ids), 512):
+            ids = [str(nid) for nid in node_ids[start:start + 512]]
+            try:
+                self._client.delete(
+                    collection_name=COLLECTION,
+                    filter=f'kind == "scene" and doc_id in {json.dumps(ids)}',
+                )
+            except Exception as e:
+                self._unremoved_grid_ids.update(ids)
+                log.warning("milvus_backend: filtering %d grid IDs after delete failed: %s", len(ids), e)
+            else:
+                self._unremoved_grid_ids.difference_update(ids)
 
     # ── read ──────────────────────────────────────────────────────────
 
@@ -178,6 +199,10 @@ class MilvusBackend:
             pass
 
         expr = self._filter_expr(kind=kind, node_type=node_type, time_range=time_range)
+        if self._unremoved_grid_ids and kind in (None, "scene"):
+            ids = json.dumps(sorted(self._unremoved_grid_ids))
+            visible = f'(kind != "scene" or doc_id not in {ids})'
+            expr = f"{expr} and {visible}" if expr else visible
         kwargs: Dict[str, Any] = {
             "collection_name": COLLECTION,
             "data": [list(query_vector)],
@@ -185,6 +210,9 @@ class MilvusBackend:
             "limit": int(top_k),
             "output_fields": ["doc_id", "kind", "node_type", "timestamp"],
         }
+        if kind in (None, "scene"):
+            # Read this client's legacy deletes before ranking its next scene results.
+            kwargs["consistency_level"] = "Session"
         if expr:
             kwargs["filter"] = expr
 
@@ -247,6 +275,8 @@ class MilvusBackend:
                 collection_name=COLLECTION,
                 filter=f'kind == "{_escape(kind)}"',
             )
+            if kind == "scene":
+                self._unremoved_grid_ids.clear()
         except Exception as e:  # noqa: BLE001
             log.warning("milvus_backend: clear_kind(%s) failed: %s", kind, e)
 

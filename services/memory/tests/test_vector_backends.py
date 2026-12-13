@@ -26,12 +26,14 @@ import os
 import sys
 import tempfile
 import shutil
+from unittest import SkipTest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from memory_service.core.types import MemoryNode, NodeType  # noqa: E402
+from memory_service.core.types import LogRecord, MemoryNode, NodeType  # noqa: E402
 from memory_service.storage.mongo_backend import MongoBackend  # noqa: E402
-from memory_service.storage.milvus_backend import MilvusBackend  # noqa: E402
+from memory_service.storage.milvus_backend import COLLECTION, MilvusBackend  # noqa: E402
 from memory_service.storage.bge_embedder import BgeEmbedder  # noqa: E402
 from memory_service.storage.embedding_config import EmbeddingModelConfig  # noqa: E402
 from memory_service.storage.graph_store import GraphStore  # noqa: E402
@@ -174,6 +176,27 @@ class TestGraphMilvusSync:
         assert any(h["doc_id"] == str(nid) for h in hits), hits
 
 
+class TestLegacyGridVector:
+    def test_old_pose_grid_vector_cannot_displace_a_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = MilvusBackend(os.path.join(tmp, "legacy.db"), dim=2)
+            if not index.available:
+                raise SkipTest("Milvus Lite unavailable")
+            graph = GraphStore(tmp)
+            grid = graph.add_node(MemoryNode(node_type=NodeType.PLACE, raw_log=LogRecord(tag="pose_grid"),
+                                             summary_zh="历史网格说明"))
+            place = graph.add_node(MemoryNode(node_type=NodeType.PLACE, summary="lobby"))
+            index.upsert(str(place), [0., 1.], node_type="place")
+            for error in (RuntimeError("delete unavailable"), None):
+                index.upsert(str(grid), [1., 0.], node_type="place")
+                assert index.search([1., 0.], kind="scene", top_k=1)[0]["doc_id"] == str(grid)
+                with patch.object(index._client, "delete", wraps=index._client.delete, side_effect=error):
+                    loaded = GraphStore(tmp, milvus=index)
+                assert loaded.get_node(grid).summary_zh == "历史网格说明"
+                assert index.search([1., 0.], kind="scene", top_k=1)[0]["doc_id"] == str(place)
+            assert not index._client.get(COLLECTION, str(grid), consistency_level="Strong")
+
+
 class TestPtdlMilvusSync:
     def setup_method(self):
         self.tmp = tempfile.mkdtemp()
@@ -231,6 +254,7 @@ if __name__ == "__main__":
         TestBackendAvailability(),
         TestMongoImageRoundtrip(),
         TestGraphMilvusSync(),
+        TestLegacyGridVector(),
         TestPtdlMilvusSync(),
     ]
     passed = failed = skipped = 0

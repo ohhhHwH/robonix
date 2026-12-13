@@ -1,6 +1,7 @@
 """Tests for RetrievePipeline — tag filter → LLM rank → causal/time/weight."""
 
 import sys, os, tempfile, shutil, asyncio, logging
+from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from memory_service.core.types import (
@@ -39,6 +40,24 @@ class TestRetrievePipeline:
         req = SearchRequest(query=query, tags=tags, top_k=top_k, alpha=alpha,
                             time_range=time_range)
         return asyncio.run(self.retrieve.execute(req))
+
+    def test_vector_only_excludes_grid_even_when_linked_to_object(self):
+        vectors = VectorStore(embedder=Mock(is_semantic=True, encode=Mock(return_value=[1., 0.])))
+        remember = RememberPipeline(self.graph, self.tags, vectors)
+        retrieve = RetrievePipeline(self.graph, self.tags, vectors)
+        grid = asyncio.run(remember.execute(RememberRequest(
+            "s", "p", LogRecord(1, "Info", "pose_grid", "grid cell"),
+            kv={"node_type": "place"},
+        ))).node_id
+        sofa = asyncio.run(remember.execute(RememberRequest(
+            "s", "p", LogRecord(2, "Info", "scene", "sofa"), parent_node_id=grid,
+            kv={"node_type": "object_observation"},
+        ))).node_id
+        with patch("memory_service.core.llm_search.llm_search_available", return_value=False):
+            dense = asyncio.run(retrieve.execute(SearchRequest(query="grid", alpha=0, top_k=2)))
+            keywords = asyncio.run(retrieve.execute(SearchRequest(query="grid", alpha=1, top_k=1)))
+        assert [n.node_id for n in dense.nodes] == [sofa]
+        assert [n.node_id for n in keywords.nodes] == [grid]
 
     def test_tag_filter_returns_correct_node(self):
         # Write nodes with different scene types

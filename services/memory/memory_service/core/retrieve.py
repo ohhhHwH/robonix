@@ -169,6 +169,7 @@ class RetrievePipeline:
         top_k = max(1, request.top_k)
         overfetch = max(top_k * 3, 10)
 
+        pure_vector = False
         if llm_search.llm_search_available():
             # Path A: LLM (default -- best quality, works without embedding)
             log.info("search: using LLM ranker")
@@ -181,6 +182,13 @@ class RetrievePipeline:
         elif self._vectors.is_semantic:
             # Path B: BM25 + Cosine hybrid (embedding model installed)
             log.info("search: LLM unavailable -- using embedding ranker")
+            alpha = self._vectors.alpha if request.alpha is None else request.alpha
+            pure_vector = alpha == 0
+            if pure_vector:
+                candidate_ids = {
+                    n.node_id for n in self._graph.get_nodes(list(candidate_ids))
+                    if not n.is_pose_grid
+                }
             ranked = self._vectors.search(
                 query=request.query,
                 candidate_ids=candidate_ids,
@@ -267,7 +275,7 @@ class RetrievePipeline:
         final_scores: List[tuple[int, float]] = []
         for nid in post_causal:
             node = self._graph.get_node(nid)
-            if node is None:
+            if node is None or (pure_vector and node.is_pose_grid):
                 continue
             weight = node.weight
             hybrid = score_map.get(nid, 0.0)

@@ -293,6 +293,10 @@ class MemoryNode:
         return (self.node_type in (NodeType.OBJECT_OBSERVATION, NodeType.PATH_SEGMENT, NodeType.PLACE)
                 or bool(self.raw_log and self.raw_log.tag == "scene"))
 
+    @property
+    def is_pose_grid(self) -> bool:
+        return self.raw_log is not None and self.raw_log.tag == "pose_grid"
+
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {}
         d["node_id"] = self.node_id

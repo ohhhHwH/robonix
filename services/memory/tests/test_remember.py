@@ -1,6 +1,7 @@
 """Tests for RememberPipeline — LogRecord → MemoryNode write path."""
 
 import sys, os, tempfile, shutil, asyncio
+from unittest.mock import Mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from memory_service.core.types import (
@@ -147,6 +148,39 @@ class TestRememberPipeline:
 
     def _run(self, req):
         return asyncio.run(self.pipeline.execute(req))
+
+    def test_pose_grid_keeps_photos_without_running_models(self):
+        model = Mock()
+        model.encode.return_value = [1., 0.]
+        model.translate.return_value = "房间"
+        milvus = Mock(available=True)
+        graph = GraphStore(self.tmp, milvus=milvus, embedder=model, translator=model)
+        vectors = VectorStore(embedding_enabled=True, embedder=model)
+        pipe = RememberPipeline(graph, self.tags, vectors, self.images, translator=model)
+        location = SpatialContext(origin="map", center={"x": -1.0, "y": 1.0, "z": 0.0},
+                                  radius_m=2.0, semantic_region="grid:-1,0")
+        grid = RememberRequest("s", "p", LogRecord(1, "Info", "pose_grid", "grid cell (-1,0)"),
+                               kv={"node_type": "place"}, spatial=location, image_base64="ZnJhbWU=")
+        nid = asyncio.run(pipe.save_scene_shot(grid)).node_id
+        pipe.append_scene_image(graph.get_node(nid), "dHVybg==", 2)
+        node = graph.get_node(nid)
+        assert node.summary == node.summary_en == grid.log_record.msg
+        assert node.summary_zh == "" and node.embedding == []
+        assert graph.promote_to_long_term(nid) == nid
+        assert graph.rebuild_milvus() == 0
+        restored = GraphStore(self.tmp, translator=model).get_node(nid)
+        assert restored.summary_zh == "" and restored.spatial_data == location
+        assert [self.images.read_bytes_by_ref(ref) for ref in restored.image_refs] == [b"frame", b"turn"]
+        model.translate.assert_not_called()
+        model.encode.assert_not_called()
+        milvus.upsert.assert_not_called()
+
+        place = RememberRequest("s", "p", LogRecord(3, "Info", "place_manager", "room"),
+                                kv={"node_type": "place"})
+        place_id = asyncio.run(pipe.save_scene_shot(place)).node_id
+        assert graph.get_node(place_id).summary_zh == "房间"
+        model.encode.assert_called_once_with("room")
+        milvus.upsert.assert_called_once()
 
     def test_full_write_consistency(self):
         lr = LogRecord(ts=100, level="Info", tag="exec",

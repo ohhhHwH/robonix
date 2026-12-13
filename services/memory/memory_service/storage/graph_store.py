@@ -2,9 +2,8 @@
 
 MongoDB (``scene_nodes`` / ``causal_edges``) is the authoritative store when
 available; the JSON file is kept as a graceful-degradation fallback (and a
-one-time backfill source).  The derived Milvus vector index is synced on the
-same write path ("先 Mongo 后 Milvus", design doc §5.1): every add/update/
-promote upserts a ``memory_vectors`` row keyed by ``doc_id=str(node_id)``.
+one-time backfill source).  The same write path updates the Milvus index for nodes
+that participate in vector search. Pose-grid records are excluded.
 
 Interface is designed so a NetworkX / Neo4j backend can be swapped in later.
 """
@@ -476,12 +475,12 @@ class GraphStore:
             log.warning("graph_store: embed for node %d failed: %s", node.node_id, e)
             return []
 
-    def _sync_milvus_upsert(self, node: MemoryNode) -> None:
-        if self._milvus is None or not self._milvus.available:
-            return
+    def _sync_milvus_upsert(self, node: MemoryNode) -> bool:
+        if node.is_pose_grid or self._milvus is None or not self._milvus.available:
+            return False
         vec = self._milvus_vector(node)
         if not vec:
-            return
+            return False
         self._milvus.upsert(
             str(node.node_id),
             vec,
@@ -489,6 +488,7 @@ class GraphStore:
             node_type=node.node_type.value,
             timestamp=node.timestamp,
         )
+        return True
 
     def _sync_milvus_delete(self, node_id: int) -> None:
         if self._milvus is not None and self._milvus.available:
@@ -496,16 +496,10 @@ class GraphStore:
 
     @_locked
     def rebuild_milvus(self) -> int:
-        """Re-upsert every node into Milvus (on_init rebuild from Mongo).
-
-        Nodes loaded from Mongo carry no cached vector (Mongo stores none),
-        so ``_sync_milvus_upsert`` re-embeds each one via the BGE embedder.
-        """
+        """Return the number of node vectors submitted to Milvus."""
         if self._milvus is None or not self._milvus.available:
             return 0
-        for node in self._nodes.values():
-            self._sync_milvus_upsert(node)
-        return len(self._nodes)
+        return sum(self._sync_milvus_upsert(node) for node in self._nodes.values())
 
     def _persist(self) -> None:
         """Flush nodes and edges to the JSON fallback + MongoDB."""
@@ -579,6 +573,11 @@ class GraphStore:
 
         if self._nodes:
             self._next_id = max(self._next_id, max(self._nodes) + 1)
+            grids = [n for n in self._nodes.values() if n.is_pose_grid]
+            for node in grids:
+                node.embedding = []
+            if grids and self._milvus is not None:
+                self._milvus.discard_pose_grid_vectors([n.node_id for n in grids])
             self._backfill_summary_zh()
 
     def _backfill_summary_zh(self) -> None:
@@ -591,14 +590,15 @@ class GraphStore:
         CJK sources pass through the translator unchanged, so real work is
         paid only once per node.
 
-        ``place`` / ``path_segment`` summaries are structured descriptors
-        ("grid cell (0,0) center=… heading bucket N"), not free text — keep
-        them untranslated (and undo any earlier over-eager translation).
+        Pose-grid summaries keep their stored values. Other place and path
+        records use the source descriptor.
         """
         if self._translator is None:
             return
         changed = False
         for node in self._nodes.values():
+            if node.is_pose_grid:
+                continue
             src = (node.summary_en or node.summary or "").strip()
             if not src:
                 continue

@@ -333,40 +333,25 @@ class RememberPipeline:
         # 1. Extract tags
         tags = _rule_based_tag_extraction(log_record, spatial, kv)
 
-        # 2. Generate summary — for path_segment/object_observation/place/plan,
-        # use the caller-provided message directly (contains structured info).
-        if kv.get("node_type") in ("path_segment", "object_observation", "place", "plan"):
-            summary = log_record.msg
-        else:
-            summary = _generate_summary(log_record, spatial, kv)
-
-        # 3. Build MemoryNode (without node_id — GraphStore assigns it)
         now = time.time_ns()
         if kv.get("task_type") == "plan":
             # unreachable — handled by early return above
             raise AssertionError("plan should not reach here")
         elif kv.get("node_type") == "path_segment":
-            embedding_text = summary
             node_type = NodeType.PATH_SEGMENT
             weight = 0.6
         elif kv.get("node_type") == "object_observation":
-            embedding_text = summary
             node_type = NodeType.OBJECT_OBSERVATION
             weight = 0.5
         elif kv.get("node_type") == "place":
-            embedding_text = summary
             node_type = NodeType.PLACE
             weight = 0.7  # place nodes are important spatial anchors
         elif kv.get("node_type") == "plan":
-            embedding_text = summary
             node_type = NodeType.LONG_TERM  # plan as long-term (reusable)
             weight = 0.8  # plans are high-value reference points
         else:
-            embedding_text = summary
             node_type = NodeType.SHORT_TERM
             weight = 0.5
-
-        embedding = self._vectors.encode(embedding_text, modality="text")
 
         # ── Dataset-spec media refs (P0) from kv JSON strings ──
         depth_refs = _kv_json_load(kv.get("depth_refs"), [])
@@ -376,10 +361,6 @@ class RememberPipeline:
 
         node = MemoryNode(
             node_id=0,  # GraphStore will assign
-            summary=summary,
-            summary_zh=(self._translator.translate(summary)
-                        if self._translator is not None else summary),
-            summary_en=summary,
             raw_log=log_record,
             timestamp=log_record.ts or now,
             spatial_data=spatial,
@@ -387,7 +368,6 @@ class RememberPipeline:
             camera_params=request.camera_params,
             tags=tags,
             weight=weight,
-            embedding=embedding,
             node_type=node_type,
             created_at=now,
             version=1,
@@ -396,6 +376,16 @@ class RememberPipeline:
             video_clip_refs=video_clip_refs,
             confidence_flags=confidence_flags,
         )
+        summary = log_record.msg
+        if not node.is_pose_grid:
+            if kv.get("node_type") not in ("path_segment", "object_observation", "place", "plan"):
+                summary = _generate_summary(log_record, spatial, kv)
+            node.embedding = self._vectors.encode(summary, modality="text")
+            node.summary_zh = (
+                self._translator.translate(summary) if self._translator is not None else summary
+            )
+        node.summary = node.summary_en = summary
+        embedding = node.embedding
 
         # 4. Persist to GraphStore first to get node_id
         node_id = self._graph.add_node(node)

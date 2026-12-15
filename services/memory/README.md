@@ -21,6 +21,8 @@ namespace — Pilot discovers both backends and the LLM chooses between them.
 | `robonix/service/memory/list_mem_objects` | Page through current scene-memory objects by ID. Pass an empty JSON object for counts of the 32 most frequent labels and the total number of labels, or filter by a stored label and continue with `after=next_after`. Pages default to 8 objects and allow up to 20 |
 | `robonix/service/memory/object_history` | Read previous observations or the latest position change for one `obj_id` |
 
+Scene records tagged `pose_grid` keep the original description, pose, timestamps and photos. Memory skips translation and dense indexing for these records. Loading a retained scene removes its old grid vectors from Milvus. Keyword and graph lookups can still return the records.
+
 ## Architecture
 
 ```

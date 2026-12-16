@@ -9,6 +9,11 @@ description: >-
 #   MEMGRAPH_KEEP_DATA         1/true/yes keeps graph_store.json and
 #                              <package>/data/images across starts; by default
 #                              both are deleted at every start.
+#   MEMGRAPH_CAPACITY          Start cleanup above this graph size (12000).
+#   MEMGRAPH_FORGET_TARGET     Stop at this count (default min(capacity, 11500)).
+#   MEMGRAPH_FORGET_THRESHOLD  Only delete scores strictly below this value (0.40).
+#                              Use AGENT_MEMORY_DIR/forget_policy.json when
+#                              the catalog launcher filters these settings.
 #   MEMGRAPH_ENABLE_EMBEDDING  1/true/yes loads the embedding model and enables
 #                              BM25 + cosine ranking; default off (BM25 only).
 #   EMBEDDING_MODEL_PATH       local all-MiniLM-L6-v2 directory; default uses

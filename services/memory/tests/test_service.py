@@ -357,6 +357,9 @@ def test_clean_slate_preserves_plan_memory(tmp_path, monkeypatch):
     memory_dir.mkdir()
     images_dir.mkdir()
     (memory_dir / "graph_store.json").write_text("{}")
+    (memory_dir / "graph_access.json").write_text("{}")
+    (memory_dir / "forget.json").write_text('{"pending":[0]}')
+    (memory_dir / "forget_policy.json").write_text('{"capacity":42}')
     (memory_dir / "ptdl_store.json").write_text('{"queries": []}')
     (images_dir / "frame.jpg").write_bytes(b"frame")
     monkeypatch.setattr(service_module, "MEMORY_DIR", str(memory_dir))
@@ -365,5 +368,25 @@ def test_clean_slate_preserves_plan_memory(tmp_path, monkeypatch):
     service_module._clean_slate()
 
     assert not (memory_dir / "graph_store.json").exists()
+    assert not (memory_dir / "graph_access.json").exists()
+    assert not (memory_dir / "forget.json").exists()
+    assert (memory_dir / "forget_policy.json").read_text() == '{"capacity":42}'
     assert (memory_dir / "ptdl_store.json").read_text() == '{"queries": []}'
     assert list(images_dir.iterdir()) == []
+
+
+def test_remember_uses_local_capacity_policy(tmp_path, monkeypatch):
+    from memory_service.core.types import MemoryNode
+
+    for name in ("MEMGRAPH_CAPACITY", "MEMGRAPH_FORGET_TARGET", "MEMGRAPH_FORGET_THRESHOLD"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "forget_policy.json").write_text('{"capacity":1,"target":1}')
+    svc = MemoryService(data_dir=str(tmp_path))
+    asyncio.run(svc.init())
+    stale = svc.graph.add_node(MemoryNode(created_at=1, summary="old"))
+    reply = asyncio.run(svc.remember("test", "plan", LogRecord(msg="new")))
+    worker = svc.graph._worker
+    if worker:
+        worker.join(timeout=5)
+    assert svc.graph.get_node(stale) is None
+    assert svc.graph.all_ids() == [reply.node_id]

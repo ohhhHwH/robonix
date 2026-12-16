@@ -23,6 +23,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import List, Optional, Set
 
@@ -163,18 +164,25 @@ class ImageStore:
 
     def remove(self, node_id: int) -> bool:
         """Delete all images for a node.  Returns True if anything was deleted."""
-        removed = False
+        removed = self.remove_scene_files(node_id)
         if self._mongo_ready:
             if self._mongo.image_count(node_id) > 0:
                 self._mongo.clear_images(node_id)
                 removed = True
-        node_dir = self._node_dir(node_id)
-        if node_dir.exists():
-            import shutil
-            shutil.rmtree(str(node_dir), ignore_errors=True)
-            removed = True
         log.debug("image_store: removed images for node %d", node_id)
         return removed
+
+    def remove_scene_files(self, node_id: int) -> bool:
+        """Only numeric scene owners can be reclaimed, never a plan archive."""
+        if type(node_id) is not int or node_id < 0:
+            raise ValueError("invalid scene image owner")
+        directory = self._node_dir(node_id)
+        if directory.is_symlink():
+            raise ValueError("refusing to delete a linked image directory")
+        if not directory.exists():
+            return False
+        shutil.rmtree(directory)
+        return True
 
     # ── GC ─────────────────────────────────────────────────────────────
 
@@ -207,7 +215,6 @@ class ImageStore:
                     child.rmdir()
                     removed += 1
             else:
-                import shutil
                 shutil.rmtree(str(child), ignore_errors=True)
                 log.info("image_store: gc orphan dir for node %d", nid)
                 removed += 1

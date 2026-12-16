@@ -166,10 +166,31 @@ class TestRetrievePipeline:
 
     def test_access_count_updated(self):
         self._remember("s1", "p1", "grasped cup in kitchen")
-        resp = self._search("cup")
-        for n in resp.nodes:
-            assert n.access_count >= 1
-            assert n.last_access > 0
+        self._remember("s1", "p1", "grasped cup in workshop")
+        req = SearchRequest(query="cup", top_k=1)
+        with patch("memory_service.core.llm_search.llm_search_available", return_value=False):
+            asyncio.run(self.retrieve.execute(req, record_access=False))
+            resp = asyncio.run(self.retrieve.execute(req))
+        assert len(resp.nodes) == 1
+        assert resp.nodes[0].access_count == 1 and resp.nodes[0].last_access > 0
+        stored = GraphStore(self.tmp).get_nodes(self.graph.all_ids())
+        assert sum(n.access_count for n in stored) == 1
+
+    def test_tier1_discards_answers_from_deleted_entries(self):
+        for i in range(3):
+            self.graph.text_index.append(MemoryNode(node_id=i, summary=f"memory {i}"))
+
+        async def answer(**kwargs):
+            self.graph.text_index.remove(0)
+            return {"can_answer": True, "answer": "memory 0"}
+
+        with patch("memory_service.core.retrieve._TIER1_ENABLED", True), \
+             patch("memory_service.core.llm_search.llm_search_available", return_value=True), \
+             patch("memory_service.core.llm_search.llm_json_chat", side_effect=answer) as chat:
+            resp = self._search("what was stored?")
+        chat.assert_awaited_once()
+        assert "memory 0" in chat.call_args.kwargs["user_msg"]
+        assert not resp.vlm_answer and not resp.nodes
 
 
 # ── Runner ───────────────────────────────────────────────────────────────

@@ -17,6 +17,7 @@ Tier 3 (VLM feature extraction):
 
 from __future__ import annotations
 
+import asyncio
 import json as _json
 import logging
 import os
@@ -25,10 +26,11 @@ from typing import List, Optional, Set
 
 from ..storage.graph_store import GraphStore
 from ..storage.tag_index import TagIndex
+from ..storage.text_index import TextIndex
 from ..storage.vector_store import VectorStore
 from . import llm_search
 from .types import (
-    MemoryNode, SearchRequest, SearchResponse, TagFilter,
+    SearchRequest, SearchResponse, TagFilter,
 )
 
 log = logging.getLogger("scribe_mem")
@@ -49,7 +51,7 @@ _TIER1_PROMPT = (
 )
 
 
-async def _tier1_text_index_scan(query: str) -> Optional[dict]:
+async def _tier1_text_index_scan(query: str, index: TextIndex) -> Optional[dict]:
     """Scan the text index with an LLM to short-circuit retrieval.
 
     Returns ``None`` if Tier 1 is disabled, LLM is unavailable, or the
@@ -62,14 +64,12 @@ async def _tier1_text_index_scan(query: str) -> Optional[dict]:
         return None
 
     try:
-        from ..storage.text_index import get_text_index
-        ti = get_text_index()
-        full_text = ti.full_text(max_lines=200)
+        full_text = index.full_text(max_lines=200)
         if not full_text.strip():
             log.debug("tier1: text index empty -- skipping")
             return None
-        if ti.count() < 3:
-            log.debug("tier1: too few nodes (%d) -- skipping", ti.count())
+        if index.count() < 3:
+            log.debug("tier1: too few nodes (%d) -- skipping", index.count())
             return None
     except Exception as e:
         log.debug("tier1: text_index unavailable: %s", e)
@@ -91,7 +91,8 @@ async def _tier1_text_index_scan(query: str) -> Optional[dict]:
         log.debug("tier1: LLM call failed: %s", e)
         return None
 
-    if response is None:
+    # The model may still be answering from a node that was deleted during the call.
+    if response is None or full_text != index.full_text(max_lines=200):
         return None
 
     try:
@@ -123,7 +124,7 @@ class RetrievePipeline:
         self._vlm_extractor = vlm_extractor
         self._image_store = image_store  # lazy Mongo image loader (VLM QA)
 
-    async def execute(self, request: SearchRequest) -> SearchResponse:
+    async def execute(self, request: SearchRequest, *, record_access: bool = True) -> SearchResponse:
         """Execute the search pipeline: Tier1 text index -> Tier2 rank -> filters.
 
         Returns:
@@ -132,7 +133,7 @@ class RetrievePipeline:
         # ================================================================
         # Tier 1: Text index scan (LLM short-circuit)
         # ================================================================
-        tier1_result = await _tier1_text_index_scan(request.query)
+        tier1_result = await _tier1_text_index_scan(request.query, self._graph.text_index)
         if tier1_result is not None and tier1_result.get("can_answer"):
             answer = tier1_result.get("answer", "")
             if answer:
@@ -284,16 +285,11 @@ class RetrievePipeline:
         final_scores.sort(key=lambda x: x[1], reverse=True)
 
         # -- Fetch full nodes --
-        result_nodes: List[MemoryNode] = []
-        for nid, _ in final_scores[:top_k]:
-            node = self._graph.get_node(nid)
-            if node is not None:
-                # Update access metadata (persist to GraphStore so it
-                # survives reboots -- used by forget/compact scoring).
-                node.last_access = time.time_ns()
-                node.access_count += 1
-                self._graph.update_node(nid, node)
-                result_nodes.append(node)
+        ids = [nid for nid, _ in final_scores[:top_k]]
+        if ids and record_access:
+            live = await asyncio.to_thread(self._graph.record_access, ids)
+            ids = [nid for nid in ids if nid in live]
+        result_nodes = self._graph.get_nodes(ids)
 
         log.info("search: \"%s\" -> %d results", request.query[:60], len(result_nodes))
 
@@ -323,26 +319,21 @@ class RetrievePipeline:
                                 query=request.query,
                                 image_paths=node.image_refs,
                             )
-                            if features is not None and features.get("can_answer_query"):
-                                answer = features.get("answer_to_query", "")
-                                if answer:
-                                    log.info("search: tier3 -> VLM answered: %r",
-                                             answer[:120])
-                                    # Return the enriched node + answer
-                                    result_nodes = [node]
-                                    return SearchResponse(
-                                        nodes=result_nodes,
-                                        vlm_answer=answer,
-                                    )
                         except Exception as e:
                             log.debug("search: tier3 extract failed for node %d: %s",
                                       node.node_id, e)
-
-                    # Re-rank after enrichment (if no direct answer)
-                    if result_nodes:
-                        pass  # already returned above
-                    else:
-                        log.info("search: tier3 -- enrichment done, no direct answer")
+                            continue
+                        if not features or not features.get("can_answer_query"):
+                            continue
+                        answer = features.get("answer_to_query", "")
+                        if not answer:
+                            continue
+                        if record_access and not await asyncio.to_thread(
+                            self._graph.record_access, [node.node_id]
+                        ):
+                            continue
+                        log.info("search: tier3 -> VLM answered: %r", answer[:120])
+                        return SearchResponse(nodes=[node], vlm_answer=answer)
             else:
                 log.info("search: tier3 hook -- VLMFeatureExtractor not configured")
 

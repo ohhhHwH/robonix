@@ -100,7 +100,7 @@ def _link_session_pipeline(
         # we fall back to simple predecessor linking — the immediately
         # prior node in time is the most likely causal ancestor.
         try:
-            graph.add_edge(candidate_id, node_id)
+            graph.add_edge(candidate_id, node_id, inferred=True)
             log.debug("causal: TRIGGERS edge %d → %d (session pipeline)",
                       candidate_id, node_id)
         except ValueError:
@@ -171,7 +171,7 @@ def _link_spatial(
 
     if best_nid is not None:
         try:
-            graph.add_edge(best_nid, node_id)
+            graph.add_edge(best_nid, node_id, inferred=True)
             log.debug("causal: TRIGGERS edge %d → %d (spatial %.2f m)",
                       best_nid, node_id, best_dist)
         except ValueError:

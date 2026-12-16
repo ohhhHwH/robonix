@@ -19,6 +19,7 @@ resolves the fused top-k back to concrete items (memory nodes or saved plans).
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -209,6 +210,7 @@ class FusedSearch:
         tags_filter: Optional[TagFilter] = None,
         time_range: Optional[Tuple[int, int]] = None,
         gap: Optional[float] = None,
+        record_access: bool = True,
     ) -> Dict[str, Any]:
         """Run the fused search and return a ``{"results": [...]}`` dict.
 
@@ -216,6 +218,8 @@ class FusedSearch:
         (``None`` when the vector route did not score it).  When ``gap`` is
         set, each result also carries ``ambiguous`` (``True`` when its
         similarity is within ``gap`` of the best similarity in the top-k).
+        Internal probes pass ``record_access=False`` so they cannot protect
+        a node from capacity-based deletion.
         """
         routes = list(routes or DEFAULT_ROUTES)
         overfetch = max(top_k * 3, 20)
@@ -253,7 +257,9 @@ class FusedSearch:
                     for route, ranked in rankings.items()}
 
         results: List[Dict[str, Any]] = []
-        for doc_id, score in fused[:top_k]:
+        for doc_id, score in fused:
+            if len(results) >= top_k:
+                break
             item = self._resolve(doc_id)
             if item is None:
                 continue
@@ -269,6 +275,14 @@ class FusedSearch:
                 "timestamp": item["timestamp"],
                 item["kind"]: item["payload"],
             })
+
+        if record_access:
+            ids = {int(r["doc_id"]) for r in results if r["kind"] in ("scene", "memory")}
+            if ids:
+                # A deletion may have committed between ranking and recording this hit.
+                live = await asyncio.to_thread(self._graph.record_access, ids)
+                results = [r for r in results if r["kind"] not in ("scene", "memory")
+                           or int(r["doc_id"]) in live]
 
         out: Dict[str, Any] = {"results": results}
         if gap is not None:
@@ -328,8 +342,10 @@ class FusedSearch:
             return [], {}
         hits: List[Dict[str, Any]] = []
         if domain in ("scene", "all"):
+            pending = self._graph.pending_deletions() if self._graph is not None else []
+            filters = {"exclude_scene_ids": pending} if pending else {}
             hits.extend(self._milvus.search(qvec, top_k=overfetch, kind="scene",
-                                            time_range=time_range))
+                                            time_range=time_range, **filters))
         if domain in ("plan", "all"):
             hits.extend(self._milvus.search(qvec, top_k=overfetch, kind="plan",
                                             time_range=time_range))
@@ -400,7 +416,7 @@ class FusedSearch:
         labels: Set[str] = set()
         for nid in node_ids:
             node = self._graph.get_node(nid)
-            if node is None:
+            if node is None or node.tags is None:
                 continue
             for o in (node.tags.objects_present or []):
                 if o:

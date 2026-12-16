@@ -63,6 +63,18 @@ class TestImageStore:
     def test_remove_nonexistent(self):
         assert self.store.remove(12345) is False
 
+    def test_remove_scene_files_protects_plan_images(self):
+        execution = "exec-" + "a" * 40
+        ref = self.store.save_verification_image(execution, b"archive", "image/jpeg")["ref"]
+        self.store.save(0, b"scene")
+        assert self.store.remove_scene_files(0)
+        assert not self.store.remove_scene_files(0)
+        self.store._node_dir(0).symlink_to(self.store._node_dir(execution), target_is_directory=True)
+        for invalid in (0, execution, "../plans", -1):
+            with unittest.TestCase().assertRaises(ValueError):
+                self.store.remove_scene_files(invalid)
+        assert self.store.read_bytes_by_ref(ref) == b"archive"
+
     def test_images_persist_on_disk(self):
         self.store.save(10, b"persist test")
         node_dir = self.store._node_dir(10)

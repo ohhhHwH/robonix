@@ -77,6 +77,7 @@ from .storage.translator import Translator  # noqa: E402
 from .core.remember import RememberPipeline  # noqa: E402
 from .core.retrieve import RetrievePipeline  # noqa: E402
 from .core.compact import CompactPipeline  # noqa: E402
+from .core.forget import ForgetPolicy  # noqa: E402
 from .core import llm_search, observe  # noqa: E402
 from .core.fusion import FusedSearch  # noqa: E402
 from .core.verification import GoalVerification, capture_frame  # noqa: E402
@@ -110,6 +111,7 @@ IMAGES_DIR = os.getenv("MEMGRAPH_IMAGE_DIR", str(Path(__file__).resolve().parent
 # must survive a restart. Set MEMGRAPH_KEEP_DATA=1 to additionally preserve
 # the observation graph (e.g. debugging persistence bugs).
 _KEEP_DATA = os.environ.get("MEMGRAPH_KEEP_DATA", "0") in ("1", "true", "yes")
+_FORGET_POLICY = ForgetPolicy.load(MEMORY_DIR)
 
 # Set MEMGRAPH_DISABLE_PLAN_MEMORY=1 to stop persisting RTDL plan memory.
 # ptdl_remember (and mem_remember type=plan) become a no-op, so a plan is never
@@ -125,6 +127,8 @@ def _clean_slate() -> None:
     long-term and must survive a restart (see ptdl_store.py).
     """
     import shutil
+    for name in ("graph_access.json", "forget.json", "text_index.txt"):
+        (Path(MEMORY_DIR) / name).unlink(missing_ok=True)
     graph_json = os.path.join(MEMORY_DIR, "graph_store.json")
     if os.path.exists(graph_json):
         os.remove(graph_json)
@@ -267,6 +271,7 @@ class MemoryService:
                  embedding_config=None, alpha: float = 0.3):
         if data_dir:
             self.graph = GraphStore(data_dir=data_dir)
+            self._policy = ForgetPolicy.load(data_dir)
             self.tags = TagIndex()
             self.timeline = ObjectTimeline()
             ecfg = embedding_config or EmbeddingModelConfig()
@@ -274,13 +279,14 @@ class MemoryService:
                                       embedding_enabled=_ENABLE_EMBEDDING)
         else:
             self.graph = _graph
+            self._policy = _FORGET_POLICY
             self.tags = _tags
             self.vectors = _vectors
             self.timeline = ObjectTimeline()
             self.timeline.rebuild(self.graph.get_nodes(self.graph.all_ids()))
 
         # Always create own pipelines bound to own stores
-        self._images = ImageStore()
+        self._images = ImageStore(str(Path(data_dir) / "data/images")) if data_dir else _images
         self._remember_pipe = RememberPipeline(self.graph, self.tags, self.vectors,
                                                self._images,
                                                object_timeline=self.timeline)
@@ -299,6 +305,8 @@ class MemoryService:
         self.timeline.rebuild(nodes)
         vec_triples = [(n.node_id, n.embedding, n.summary) for n in nodes]
         self.vectors.rebuild(vec_triples)
+        self.graph.start_forgetting(self._policy, tags=self.tags, vectors=self.vectors,
+                                    images=self._images, timeline=self.timeline)
         log.info("init: rebuilt indices for %d nodes", len(nodes))
         return "ok"
 
@@ -614,7 +622,10 @@ if _MCP_AVAILABLE:
             time_range=time_range,
             kv=req_dict.get("kv") if isinstance(req_dict.get("kv"), dict) else {},
         )
-        resp = await _remember_pipe.execute(request)
+        try:
+            resp = await _remember_pipe.execute(request)
+        except (TypeError, ValueError) as exc:
+            return _json_error(str(exc), ctx="remember")
         node = _graph.get_node(resp.node_id)
         summary = node.summary if node else "?"
         log.info("API remember: sid=%s pid=%s node_id=%s summary=\"%s\"",
@@ -1122,7 +1133,7 @@ if _MCP_AVAILABLE:
                 query, top_k=top_k, domain=domain, routes=routes,
                 fusion=fusion, route_weights=route_weights,
                 tags_filter=tags_filter, time_range=time_range,
-                gap=gap,
+                gap=gap, record_access=not safety_only,
             )
         except Exception as e:
             log.warning("API mem_search failed: %s: %s", type(e).__name__, e)
@@ -1210,6 +1221,7 @@ if _MCP_AVAILABLE:
         # previous remember calls. Rebuilding from _graph would destroy
         # concurrent writes (clear-then-rebuild is not atomic).
         if _indices_initialized:
+            _graph.start_forgetting(_FORGET_POLICY, tags=_tags, vectors=_vectors, images=_images)
             log.info("on_init: indices already initialized (%d nodes), skipping rebuild",
                      _tags.count())
             return Ok()
@@ -1220,6 +1232,7 @@ if _MCP_AVAILABLE:
             _tags.rebuild(nodes)
             vec_triples = [(n.node_id, n.embedding, n.summary) for n in nodes]
             _vectors.rebuild(vec_triples)
+            _graph.start_forgetting(_FORGET_POLICY, tags=_tags, vectors=_vectors, images=_images)
 
             # MilvusLite is persistent; re-embedding every node on each restart
             # costs translate+embed per node (minutes for a flooded scene) and
@@ -1249,6 +1262,7 @@ if _MCP_AVAILABLE:
 
     @_memory_svc.on_shutdown
     def _on_shutdown():
+        _graph.stop_forgetting()
         _verification.stop()
         return Ok()
 

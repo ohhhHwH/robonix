@@ -10,10 +10,9 @@ Collections:
   plan_tasks    — one doc per saved RTDL plan tree, ``_id`` == sha1(query)
 
 Graceful degradation: when ``pymongo`` is absent or ``mongod`` is unreachable,
-``available`` is False and every method is a no-op, so callers fall back to
-the legacy JSON files.  pymongo's connection pool is thread-safe; the
-``GraphStore`` lock already serialises writers, so no extra locking is added
-here.
+``available`` is False and callers fall back to the legacy JSON files.
+Pending deletions must retry when Mongo returns. The ``GraphStore`` lock
+serialises writers.
 """
 
 from __future__ import annotations
@@ -158,6 +157,26 @@ class MongoBackend:
         col = self._col("scene_nodes")
         if col is not None:
             col.delete_one({"_id": int(node_id)})
+
+    def record_access(self, node_ids: List[int], now_ns: int) -> None:
+        col = self._col("scene_nodes")
+        if col is not None and node_ids:
+            col.update_many(
+                {"_id": {"$in": [int(n) for n in node_ids]}},
+                {"$inc": {"access_count": 1}, "$max": {"last_access": int(now_ns)}},
+            )
+
+    def delete_nodes(self, node_ids: List[int]) -> None:
+        """A partial failure leaves the batch pending for an idempotent retry."""
+        if not node_ids:
+            return
+        if not self._available:
+            raise RuntimeError("MongoDB unavailable for scene deletion")
+        ids = {"$in": [int(n) for n in node_ids]}
+        nodes = self._col("scene_nodes")
+        self._col("causal_edges").delete_many({"$or": [{"from": ids}, {"to": ids}]})
+        nodes.delete_many({"_id": ids})
+        nodes.update_many({"causal_chain": ids}, {"$pull": {"causal_chain": ids}})
 
     def count_scene(self) -> int:
         col = self._col("scene_nodes")

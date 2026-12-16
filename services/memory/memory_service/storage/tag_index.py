@@ -130,7 +130,7 @@ class TagIndex:
         final = result_sets[0]
         for s in result_sets[1:]:
             final = final & s
-        return final
+        return set(final)
 
     def rebuild(self, nodes: List[MemoryNode]) -> None:
         """Full rebuild from a list of nodes (e.g., after graph_store reload)."""

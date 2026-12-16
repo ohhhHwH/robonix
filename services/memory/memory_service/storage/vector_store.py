@@ -154,7 +154,7 @@ class BM25Index:
                 continue
             idf = math.log(1.0 + (N - df + 0.5) / (df + 0.5))
 
-            for nid, tf in posting.items():
+            for nid, tf in posting.copy().items():
                 if nid not in candidate_ids:
                     continue
                 dl = self._doc_len.get(nid, 1)

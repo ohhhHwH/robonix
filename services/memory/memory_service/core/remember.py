@@ -253,12 +253,16 @@ class RememberPipeline:
         self._translator = translator
 
     def append_scene_image(self, node: MemoryNode, image_base64: str, timestamp: int) -> None:
-        node = replace(node, timestamp=timestamp)
-        if image_base64 and self._images is not None:
-            self._images.save(node.node_id, base64.b64decode(image_base64))
-            node.image_refs = self._images.list(node.node_id)
-            node.frame_ts = [*node.frame_ts, timestamp]
-        self._graph.update_node(node.node_id, node)
+        with self._graph.write_batch():
+            current = self._graph.get_node(node.node_id)
+            if current is None:
+                raise ValueError(f"Node {node.node_id} not found")
+            node = replace(current, timestamp=timestamp)
+            if image_base64 and self._images is not None:
+                self._images.save(node.node_id, base64.b64decode(image_base64))
+                node.image_refs = self._images.list(node.node_id)
+                node.frame_ts = [*node.frame_ts, timestamp]
+            self._graph.update_node(node.node_id, node)
 
     async def save_scene_shot(self, request: RememberRequest) -> RememberResponse:
         spatial = request.spatial
@@ -332,11 +336,18 @@ class RememberPipeline:
 
         # 1. Extract tags
         tags = _rule_based_tag_extraction(log_record, spatial, kv)
+        if kv.get("task_type") in ("safety", "safety_constraint", "skill_source"):
+            tags.task_type = kv["task_type"]
+        if "quality_score" in kv:
+            quality = float(kv["quality_score"])
+            if not 0 <= quality <= 1:
+                raise ValueError("quality_score must be between 0 and 1")
+            tags.quality_score = quality
 
         now = time.time_ns()
-        if kv.get("task_type") == "plan":
-            # unreachable — handled by early return above
-            raise AssertionError("plan should not reach here")
+        if kv.get("node_type") in ("skill", "fixed", "lesson"):
+            node_type = NodeType(kv["node_type"])
+            weight = 0.5
         elif kv.get("node_type") == "path_segment":
             node_type = NodeType.PATH_SEGMENT
             weight = 0.6
@@ -385,7 +396,11 @@ class RememberPipeline:
                 self._translator.translate(summary) if self._translator is not None else summary
             )
         node.summary = node.summary_en = summary
-        embedding = node.embedding
+        with self._graph.write_batch():
+            return self._save(node, request)
+
+    def _save(self, node, request):
+        spatial = node.spatial_data
 
         # 4. Persist to GraphStore first to get node_id
         node_id = self._graph.add_node(node)
@@ -398,7 +413,7 @@ class RememberPipeline:
                      "not persisted (P0)", node_id, len(request.depth_base64))
 
         # 5. Save image if provided (top-level image_base64 or kv fallback)
-        img_b64 = request.image_base64 or request.kv.get("image_base64", "")
+        img_b64 = request.image_base64 or (request.kv or {}).get("image_base64", "")
         if self._images and img_b64:
             t_img = time.time()
             b64_len = len(img_b64)
@@ -423,7 +438,7 @@ class RememberPipeline:
 
         # 6. Tags first into inverted index (plus stable obj_id keys — design §2)
         obj_ids = [o.obj_id for o in (spatial.objects if spatial else []) if o.obj_id]
-        self._tags.insert(node_id, tags, obj_ids=obj_ids)
+        self._tags.insert(node_id, node.tags, obj_ids=obj_ids)
 
         # 6b. Record the object timeline (design §2) — one snapshot per object.
         if self._object_timeline is not None and spatial is not None:
@@ -434,7 +449,7 @@ class RememberPipeline:
                     )
 
         # 7. Vector + BM25 index
-        self._vectors.insert(node_id, embedding, summary)
+        self._vectors.insert(node_id, node.embedding, node.summary)
 
         # 8. Causal edges — explicit parent + auto-linker
         if request.parent_node_id is not None:
@@ -458,17 +473,6 @@ class RememberPipeline:
             log.debug("remember: auto-link skipped for node %d: %s",
                       node_id, e)
 
-        # 9. Text index — lightweight LLM-friendly line
-        try:
-            from ..storage.text_index import get_text_index
-            get_text_index().append(node)
-            log.debug("remember: text_index appended node %d", node_id)
-        except Exception as e:
-            log.debug("remember: text_index skipped for node %d: %s",
-                      node_id, e)
-
-        # 10. done — plan nodes are handled by early return above;
-        # non-plan nodes go through graph_store + index pipeline.
-
-        log.info("remember: node %d → \"%s\"", node_id, summary)
+        self._graph.text_index.append(node)
+        log.info("remember: node %d → \"%s\"", node_id, node.summary)
         return RememberResponse(node_id=node_id, message=f"Memory saved as node {node_id}")

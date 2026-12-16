@@ -26,12 +26,16 @@ import os
 import sys
 import tempfile
 import shutil
-from unittest import SkipTest
+import time
+from contextlib import contextmanager
+from unittest import SkipTest, TestCase
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from memory_service.core.types import LogRecord, MemoryNode, NodeType  # noqa: E402
+from memory_service.core.forget import DAY, ForgetPolicy  # noqa: E402
+from memory_service.core.types import CausalEdge, LogRecord, MemoryNode, NodeType, TagSet  # noqa: E402
 from memory_service.storage.mongo_backend import MongoBackend  # noqa: E402
 from memory_service.storage.milvus_backend import COLLECTION, MilvusBackend  # noqa: E402
 from memory_service.storage.bge_embedder import BgeEmbedder  # noqa: E402
@@ -39,6 +43,8 @@ from memory_service.storage.embedding_config import EmbeddingModelConfig  # noqa
 from memory_service.storage.graph_store import GraphStore  # noqa: E402
 from memory_service.storage.image_store import ImageStore  # noqa: E402
 from memory_service.storage.ptdl_store import PtdlStore  # noqa: E402
+from memory_service.storage.tag_index import TagIndex  # noqa: E402
+from memory_service.storage.vector_store import VectorStore  # noqa: E402
 
 # A dedicated DB so the e2e run never touches the live `robonix_memory` data.
 TEST_DB = "robonix_memory_e2e"
@@ -197,6 +203,119 @@ class TestLegacyGridVector:
             assert not index._client.get(COLLECTION, str(grid), consistency_level="Strong")
 
 
+@contextmanager
+def _temporary_mongo():
+    db = f"{TEST_DB}_{uuid4().hex}"
+    mongo = MongoBackend(db_name=db)
+    if not mongo.available:
+        raise SkipTest("MongoDB unavailable")
+    try:
+        yield mongo
+    finally:
+        mongo._client.drop_database(db)
+        mongo.close()
+
+
+class TestSceneDeletion(TestCase):
+    def test_unavailable_backend_cannot_confirm_deletion(self):
+        with patch.object(MongoBackend, "_connect"), patch.object(MilvusBackend, "_connect"):
+            with self.assertRaises(RuntimeError):
+                MongoBackend().delete_nodes([1])
+            with self.assertRaises(RuntimeError):
+                MilvusBackend().delete_scene_nodes([1])
+
+    def test_access_and_deletion_leave_other_nodes_and_plans_intact(self):
+        with _temporary_mongo() as mongo:
+            for node_id in range(4):
+                mongo.upsert_node(MemoryNode(node_id=node_id, last_access=20))
+            mongo.upsert_node(MemoryNode(node_id=3, causal_chain=[0, 2, 1]))
+            mongo.upsert_plan({"query": "retain"})
+            mongo.upsert_edges([CausalEdge(0, 2), CausalEdge(2, 1), CausalEdge(2, 3)])
+            mongo.record_access([0, 0, 2, 99], 10)
+            assert mongo.get_node(0).access_count == 1
+            assert mongo.get_node(0).last_access == 20
+            assert mongo.get_node(99) is None
+            mongo.record_access([2], 30)
+            mongo.delete_nodes([0, 1])
+            mongo.delete_nodes([0, 1])
+            assert {n.node_id for n in mongo.all_nodes()} == {2, 3}
+            assert mongo.get_node(2).access_count == 2
+            assert mongo.get_node(2).last_access == 30
+            assert mongo.get_node(3).causal_chain == [2]
+            assert [(e.from_node_id, e.to_node_id) for e in mongo.all_edges()] == [(2, 3)]
+            assert mongo.get_plan("retain") is not None
+
+    def test_overflow_cleans_scene_and_survives_restart(self):
+        with _temporary_mongo() as mongo, tempfile.TemporaryDirectory() as tmp:
+            index = MilvusBackend(os.path.join(tmp, "overflow.db"), dim=2)
+            if not index.available:
+                raise SkipTest("Milvus Lite unavailable")
+            graph = GraphStore(tmp, mongo=mongo, milvus=index)
+            tags = TagIndex()
+            vectors = VectorStore(embedding_enabled=False)
+            images = ImageStore(os.path.join(tmp, "data", "images"), mongo=mongo)
+            old = time.time_ns() - 180 * DAY
+
+            def add(text, kind=NodeType.LONG_TERM):
+                node = MemoryNode(summary=text, created_at=old, node_type=kind,
+                                  tags=TagSet(), embedding=[1., 0.])
+                nid = graph.add_node(node)
+                tags.insert(nid, node.tags)
+                vectors.insert(nid, node.embedding, text)
+                return nid
+
+            stale = add("expired display")
+            fixed = add("floor plan", NodeType.FIXED)
+            graph.add_edge(fixed, stale)
+            images.save(stale, _FAKE_JPEG)
+            mongo.upsert_plan({"query": "retain"})
+            plan_key = PtdlStore._doc_id("retain")
+            index.upsert(plan_key, [0., 1.], kind="plan")
+            assert mongo.image_count(stale) == 1 and len(mongo.all_edges()) == 1
+            assert str(stale) in {h["doc_id"] for h in index.search([1., 0.])}
+            graph.start_forgetting(ForgetPolicy(capacity=2, target=2, threshold=.4),
+                                   tags=tags, vectors=vectors, images=images)
+            try:
+                assert graph.get_node(stale) is not None
+                with graph.write_batch():
+                    recent = add("current display")
+                    graph.record_access([recent, recent])
+                worker = graph._worker
+                if worker is not None:
+                    worker.join(timeout=10)
+                    assert not worker.is_alive()
+            finally:
+                graph.stop_forgetting()
+
+            assert not graph.pending_deletions()
+            assert tags.get_tags(stale) is None and tags.count() == vectors.count() == 2
+            assert mongo.get_node(stale) is None and not mongo.all_edges()
+            assert mongo.get_plan("retain") is not None
+            assert {h["doc_id"] for h in index.search([1., 0.])} == {str(fixed), str(recent), plan_key}
+            restored = GraphStore(tmp, mongo=mongo, milvus=index)
+            assert set(restored.all_ids()) == {fixed, recent}
+            assert restored.get_node(recent).access_count == 1
+            assert set(GraphStore(tmp).all_ids()) == {fixed, recent}
+
+    def test_pending_scene_ids_excluded_before_top_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = MilvusBackend(os.path.join(tmp, "delete.db"), dim=2)
+            if not index.available:
+                raise SkipTest("Milvus Lite unavailable")
+            index.upsert("0", [1., 0.])
+            index.upsert("1", [0., 1.])
+            index.upsert("2", [1., 0.], kind="plan")
+            with patch.object(index._client, "delete", side_effect=OSError("unavailable")):
+                with self.assertRaises(OSError):
+                    index.delete_scene_nodes([0, 2])
+            hits = index.search([1., 0.], top_k=1, kind="scene", exclude_scene_ids=[0, 2])
+            assert [h["doc_id"] for h in hits] == ["1"]
+            assert index.search([1., 0.], top_k=1, exclude_scene_ids=[0, 2])[0]["doc_id"] == "2"
+            index.delete_scene_nodes([0, 2])
+            index.delete_scene_nodes([0, 2])
+            assert {h["doc_id"] for h in index.search([1., 0.])} == {"1", "2"}
+
+
 class TestPtdlMilvusSync:
     def setup_method(self):
         self.tmp = tempfile.mkdtemp()
@@ -255,6 +374,7 @@ if __name__ == "__main__":
         TestMongoImageRoundtrip(),
         TestGraphMilvusSync(),
         TestLegacyGridVector(),
+        TestSceneDeletion(),
         TestPtdlMilvusSync(),
     ]
     passed = failed = skipped = 0

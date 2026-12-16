@@ -6,8 +6,8 @@ is the single source of truth; this index is derived and rebuildable from it
 (design doc §4).  ``doc_id`` is the primary key, so every write is an upsert.
 
 Graceful degradation mirrors ``mongo_backend``: when ``pymilvus`` /
-milvus-lite is absent, ``available`` is False and all methods no-op.  Writers
-are already serialised by ``GraphStore``'s lock.
+milvus-lite is absent, ``available`` is False. Pending deletions must retry
+when Milvus returns.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 log = logging.getLogger("scribe_mem")
 
@@ -160,22 +160,28 @@ class MilvusBackend:
         except Exception as e:  # noqa: BLE001
             log.warning("milvus_backend: delete %s failed: %s", doc_id, e)
 
+    def delete_scene_nodes(self, node_ids: List[int]) -> None:
+        if not node_ids:
+            return
+        if not self._available:
+            raise RuntimeError("Milvus unavailable for scene deletion")
+        for start in range(0, len(node_ids), 512):
+            ids = [str(int(nid)) for nid in node_ids[start:start + 512]]
+            self._client.delete(
+                collection_name=COLLECTION,
+                filter=f'kind == "scene" and doc_id in {json.dumps(ids)}',
+            )
+            self._unremoved_grid_ids.difference_update(ids)
+
     def discard_pose_grid_vectors(self, node_ids: List[int]) -> None:
         """Remove legacy vectors before they can occupy scene search results."""
         if not self._available:
             return
-        for start in range(0, len(node_ids), 512):
-            ids = [str(nid) for nid in node_ids[start:start + 512]]
-            try:
-                self._client.delete(
-                    collection_name=COLLECTION,
-                    filter=f'kind == "scene" and doc_id in {json.dumps(ids)}',
-                )
-            except Exception as e:
-                self._unremoved_grid_ids.update(ids)
-                log.warning("milvus_backend: filtering %d grid IDs after delete failed: %s", len(ids), e)
-            else:
-                self._unremoved_grid_ids.difference_update(ids)
+        try:
+            self.delete_scene_nodes(node_ids)
+        except Exception as e:
+            self._unremoved_grid_ids.update(map(str, node_ids))
+            log.warning("milvus_backend: filtering %d grid IDs after delete failed: %s", len(node_ids), e)
 
     # ── read ──────────────────────────────────────────────────────────
 
@@ -187,6 +193,7 @@ class MilvusBackend:
         kind: Optional[str] = None,
         node_type: Optional[str] = None,
         time_range: Optional[Tuple[int, int]] = None,
+        exclude_scene_ids: Iterable[int] = (),
     ) -> List[Dict[str, Any]]:
         """ANN search; returns ``[{doc_id, kind, node_type, timestamp, score}]``."""
         if not self._available:
@@ -199,10 +206,12 @@ class MilvusBackend:
             pass
 
         expr = self._filter_expr(kind=kind, node_type=node_type, time_range=time_range)
-        if self._unremoved_grid_ids and kind in (None, "scene"):
-            ids = json.dumps(sorted(self._unremoved_grid_ids))
-            visible = f'(kind != "scene" or doc_id not in {ids})'
-            expr = f"{expr} and {visible}" if expr else visible
+        if kind in (None, "scene"):
+            excluded = self._unremoved_grid_ids.union(map(str, exclude_scene_ids))
+            if excluded:
+                ids = json.dumps(sorted(excluded))
+                visible = f'(kind != "scene" or doc_id not in {ids})'
+                expr = f"{expr} and {visible}" if expr else visible
         kwargs: Dict[str, Any] = {
             "collection_name": COLLECTION,
             "data": [list(query_vector)],

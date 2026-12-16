@@ -17,14 +17,24 @@ import re
 import threading
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.types import CausalRelation, CausalEdge, MemoryNode, NodeType, ObjectCoord, SpatialContext
+from ..core.forget import RECENT, ForgetPolicy, select_deletions
 from .object_timeline import ObjectTimeline
+from .text_index import TextIndex
 from . import _locked
 
 log = logging.getLogger("scribe_mem")
+
+
+def _write_json(path, data):
+    tmp = path.with_suffix(".json.tmp")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False)
+    tmp.replace(path)
 
 
 def _identity_and_grid(obj: ObjectCoord):
@@ -64,6 +74,19 @@ class GraphStore:
         # Single monotonic counter. node_type is the sole long/short-term
         # discriminator; IDs carry no range semantics (stable across promote).
         self._next_id: int = 0
+        self.text_index = TextIndex(str(self._data_dir / "text_index.txt"))
+        self._inferred = set()
+        self._revision = 0
+        self._access_file = self._data_dir / "graph_access.json"
+        self._hits = {}
+        self._legacy = None
+        self._journal = self._data_dir / "forget.json"
+        self._batch = json.loads(self._journal.read_text()) if self._journal.exists() else {}
+        self._policy = None
+        self._worker = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._cleanup_lock = threading.Lock()
 
         self._mongo = mongo
         self._milvus = milvus
@@ -90,6 +113,12 @@ class GraphStore:
 
     # ── Node CRUD ──────────────────────────────────────────────────────
 
+    @contextmanager
+    def write_batch(self):
+        """Keep a new observation and its media, indexes and edges together."""
+        with self._lock:
+            yield
+
     @_locked
     def add_node(self, node: MemoryNode) -> int:
         """Write a node, auto-assigning node_id if not set.
@@ -99,6 +128,8 @@ class GraphStore:
         if node.node_id <= 0:
             node.node_id = self._next_node_id()
         else:
+            if node.node_id in self.pending_deletions():
+                raise ValueError("Cannot reuse an ID pending deletion")
             # Ensure counter stays ahead of explicit IDs
             self._next_id = max(self._next_id, node.node_id + 1)
 
@@ -114,7 +145,29 @@ class GraphStore:
 
         self._persist()
         self._sync_milvus_upsert(node)
+        self._trigger_forget()
         return node.node_id
+
+    @_locked
+    def record_access(self, node_ids) -> set[int]:
+        ids = set(node_ids).intersection(self._nodes)
+        if not ids:
+            return ids
+        now = time.time_ns()
+        self._revision += 1
+        for nid in ids:
+            node = self._nodes[nid]
+            node.last_access = max(now, node.last_access)
+            node.access_count += 1
+            self._hits[str(nid)] = (node.created_at, node.access_count, node.last_access)
+        # Avoid rewriting the entire graph and re-embedding nodes on a read.
+        _write_json(self._access_file, self._hits)
+        if self._mongo is not None and self._mongo.available:
+            try:
+                self._mongo.record_access(list(ids), now)
+            except Exception:
+                log.exception("graph_store: access counts saved locally, MongoDB update failed")
+        return ids
 
     @_locked
     def get_node(self, node_id: int) -> Optional[MemoryNode]:
@@ -228,6 +281,8 @@ class GraphStore:
                 f"Version conflict for node {node_id}: "
                 f"expected {existing.version}, got {node.version}"
             )
+        node.access_count = max(existing.access_count, node.access_count)
+        node.last_access = max(existing.last_access, node.last_access)
         node.version += 1
         self._inherit_notes(node)
         self._nodes[node_id] = node
@@ -259,14 +314,7 @@ class GraphStore:
         """Remove a node and its edges. Returns True if the node existed."""
         if node_id not in self._nodes:
             return False
-        # Remove edges
-        for child in list(self._children.get(node_id, set())):
-            self._parents.get(child, set()).discard(node_id)
-        for parent in list(self._parents.get(node_id, set())):
-            self._children.get(parent, set()).discard(node_id)
-        del self._nodes[node_id]
-        self._children.pop(node_id, None)
-        self._parents.pop(node_id, None)
+        self._detach(node_id)
         if self._mongo is not None:
             self._mongo.delete_node(node_id)
             self._mongo.delete_edges_for(node_id)
@@ -274,14 +322,41 @@ class GraphStore:
         self._sync_milvus_delete(node_id)
         return True
 
-    @_locked
+    def _detach(self, node_id):
+        for child in list(self._children.get(node_id, set())):
+            self._parents.get(child, set()).discard(node_id)
+            self._inferred.discard((node_id, child))
+            if child in self._nodes:
+                node = self._nodes[child]
+                node.causal_chain = [parent for parent in node.causal_chain if parent != node_id]
+        for parent in list(self._parents.get(node_id, set())):
+            self._children.get(parent, set()).discard(node_id)
+            self._inferred.discard((parent, node_id))
+        self._nodes.pop(node_id, None)
+        self._hits.pop(str(node_id), None)
+        self._children.pop(node_id, None)
+        self._parents.pop(node_id, None)
+        self._scene_timeline = None
+
     def clear_all(self) -> None:
         """Remove all nodes, edges, and reset the ID counter."""
+        # Do not reuse numeric IDs while a previous batch owns their files.
+        with self._cleanup_lock, self._lock:
+            self._clear_all()
+
+    def _clear_all(self):
         self._notes_file.unlink(missing_ok=True)
         self._notes.clear()
         self._nodes.clear()
         self._children.clear()
         self._parents.clear()
+        self._inferred.clear()
+        self._hits.clear()
+        self._legacy = None
+        self._access_file.unlink(missing_ok=True)
+        self._journal.unlink(missing_ok=True)
+        self._batch = {}
+        self.text_index.rebuild([])
         self._next_id = 0
         if self._mongo is not None:
             self._mongo.clear_scene()
@@ -300,14 +375,158 @@ class GraphStore:
         """Return all node IDs."""
         return list(self._nodes.keys())
 
+    @_locked
+    def pending_deletions(self) -> list[int]:
+        return list(self._batch.get("pending", ()))
+
+    @_locked
+    def start_forgetting(self, policy: ForgetPolicy, *, tags, vectors, images, timeline=None):
+        if self._policy == policy and not self._stop.is_set() and self._tags is tags:
+            return
+        self._policy = policy
+        self._tags, self._vectors, self._images = tags, vectors, images
+        self._timeline = timeline
+        self._stop.clear()
+        self.text_index.rebuild(self._nodes.values())
+        self._trigger_forget()
+
+    def stop_forgetting(self):
+        with self._lock:
+            self._stop.set()
+            self._wake.set()
+            worker = self._worker
+        if worker:
+            worker.join()
+
+    def _trigger_forget(self):
+        if self._policy is None or self._stop.is_set():
+            return
+        if len(self._nodes) <= self._policy.capacity and not (
+                self._batch.get("pending") or self._batch.get("continue")):
+            return
+        if self._worker is not None:
+            self._wake.set()
+            return
+        self._worker = threading.Thread(target=self._forget, name="memory-forget", daemon=True)
+        self._worker.start()
+
+    def _forget(self):
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                with self._cleanup_lock:
+                    if self.pending_deletions():
+                        self._finish_deletions()
+                    if self._select_batch():
+                        continue
+                with self._lock:
+                    if not self._batch.get("pending") and not self._wake.is_set():
+                        self._worker = None
+                        return
+            except Exception:
+                log.exception("forget: could not checkpoint the graph")
+            self._wake.wait(30)
+        with self._lock:
+            self._worker = None
+
+    def _rank(self):
+        with self._lock:
+            now = time.time_ns()
+            revision = self._revision
+            nodes = list(self._nodes.values())
+            protected = {p for node in nodes for p in node.causal_chain
+                         if (p, node.node_id) not in self._inferred}
+            protected.update(p for p, children in self._children.items()
+                             if any((p, c) not in self._inferred for c in children))
+            if self._legacy and now < self._legacy[1]:
+                protected.update(nid for nid in self._nodes if nid < self._legacy[0])
+        for node in nodes:
+            for ref in node.image_refs:
+                match = re.search(r"(?:^mongo:|/)([0-9]+)(?::|/frame_)", str(ref))
+                if match and int(match[1]) != node.node_id:
+                    protected.add(int(match[1]))
+        return revision, now, select_deletions(nodes, protected, self._policy, now)
+
+    def _select_batch(self):
+        with self._lock:
+            policy = self._policy
+            count = len(self._nodes)
+            if self._stop.is_set() or count <= policy.target:
+                return False
+            if count <= policy.capacity and not self._batch.get("continue"):
+                return False
+        revision, now, chosen = self._rank()
+        with self._lock:
+            if self._stop.is_set():
+                return False
+            if revision != self._revision:
+                # Recheck under the lock once so a busy reader cannot starve cleanup.
+                _, now, chosen = self._rank()
+                count = len(self._nodes)
+            if not chosen:
+                if self._batch.get("continue"):
+                    self._batch["continue"] = False
+                    _write_json(self._journal, self._batch)
+                log.warning("forget: %d active, %d over capacity, no eligible score below %s",
+                            count, max(0, count - policy.capacity), policy.threshold)
+                return False
+            pending = self.pending_deletions() + [entry["node_id"] for entry in chosen]
+            batch = {"at_ns": now, "before": count, "target": policy.target,
+                     "threshold": policy.threshold, "deleted": chosen, "pending": pending,
+                     "continue": count - len(chosen) > policy.target}
+            _write_json(self._journal, batch)
+            self._batch = batch
+            self._revision += 1
+            for entry in chosen:
+                nid = entry["node_id"]
+                self._detach(nid)
+                self._tags.remove(nid)
+                self._vectors.remove(nid)
+            if self._timeline is not None:
+                self._timeline.rebuild(self._nodes.values())
+            self.text_index.rebuild(self._nodes.values())
+            log.info("forget: removed %d nodes below %.3f, %d active",
+                     len(chosen), policy.threshold, len(self._nodes))
+            return True
+
+    def _finish_deletions(self):
+        with self._lock:
+            ids = self.pending_deletions()
+            self._write_snapshot()
+        # Each operation is idempotent. An unavailable backend must not
+        # prevent the other stores from cleaning up or new batches running.
+        failed = False
+        for delete in (self._mongo.delete_nodes if self._mongo is not None else None,
+                       self._milvus.delete_scene_nodes if self._milvus is not None else None):
+            if delete is None:
+                continue
+            try:
+                delete(ids)
+            except Exception:
+                failed = True
+                log.exception("forget: backend deletion pending for %d nodes", len(ids))
+        if self._images is not None:
+            for nid in ids:
+                self._images.remove_scene_files(nid)
+        if not failed:
+            with self._lock:
+                batch = dict(self._batch, pending=[])
+                _write_json(self._journal, batch)
+                self._batch = batch
+
     # ── Causal edges ───────────────────────────────────────────────────
 
     @_locked
-    def add_edge(self, parent_id: int, child_id: int) -> None:
+    def add_edge(self, parent_id: int, child_id: int, *, inferred: bool = False) -> None:
         """Add a causal edge: parent → child."""
         if parent_id not in self._nodes or child_id not in self._nodes:
             raise ValueError(f"Edge endpoint not found: {parent_id} -> {child_id}")
 
+        pair = (parent_id, child_id)
+        if not inferred:
+            self._inferred.discard(pair)
+        elif parent_id not in self._parents.get(child_id, ()):
+            self._inferred.add(pair)
         self._children.setdefault(parent_id, set()).add(child_id)
         self._parents.setdefault(child_id, set()).add(parent_id)
 
@@ -501,8 +720,7 @@ class GraphStore:
             return 0
         return sum(self._sync_milvus_upsert(node) for node in self._nodes.values())
 
-    def _persist(self) -> None:
-        """Flush nodes and edges to the JSON fallback + MongoDB."""
+    def _write_snapshot(self):
         self._scene_timeline = None
         nodes_data = []
         for n in self._nodes.values():
@@ -512,28 +730,36 @@ class GraphStore:
         edges_data = []
         for parent_id, children in self._children.items():
             for child_id in children:
-                edges_data.append({"from": parent_id, "to": child_id})
+                edge = {"from": parent_id, "to": child_id}
+                if (parent_id, child_id) in self._inferred:
+                    edge["inferred"] = True
+                edges_data.append(edge)
 
         payload = {
             "next_id": self._next_id,
             "nodes": nodes_data,
             "edges": edges_data,
+            "legacy_access": self._legacy,
         }
-        filepath = self._data_dir / "graph_store.json"
-        tmp = str(filepath) + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp, str(filepath))
+        _write_json(self._data_dir / "graph_store.json", payload)
 
+    def _persist(self) -> None:
+        """Flush nodes and edges to the JSON fallback + MongoDB."""
+        self._revision += 1
+        self._write_snapshot()
         # Mongo (authoritative) — only metadata, never embedding/images.
         if self._mongo is not None and self._mongo.available:
             for node in self._nodes.values():
                 self._mongo.upsert_node(node)
             self._mongo.upsert_edges(self.get_all_edges())
+        if self._hits:
+            self._access_file.unlink(missing_ok=True)
+            self._hits.clear()
 
     def _load(self) -> None:
         """Restore from JSON first, then overlay / backfill MongoDB."""
         filepath = self._data_dir / "graph_store.json"
+        data = {}
         if filepath.exists():
             with open(filepath) as f:
                 data = json.load(f)
@@ -552,6 +778,8 @@ class GraphStore:
 
             for ed in data.get("edges", []):
                 pid, cid = ed["from"], ed["to"]
+                if ed.get("inferred"):
+                    self._inferred.add((pid, cid))
                 self._children.setdefault(pid, set()).add(cid)
                 self._parents.setdefault(cid, set()).add(pid)
 
@@ -559,6 +787,12 @@ class GraphStore:
             mongo_nodes = self._mongo.all_nodes()
             if mongo_nodes:
                 # Mongo is authoritative — replace the JSON view.
+                # A JSON-only period may contain more recent search hits.
+                for node in mongo_nodes:
+                    local = self._nodes.get(node.node_id)
+                    if local and local.created_at == node.created_at:
+                        node.last_access = max(node.last_access, local.last_access)
+                        node.access_count = max(node.access_count, local.access_count)
                 self._nodes = {n.node_id: n for n in mongo_nodes}
                 self._children = {nid: set() for nid in self._nodes}
                 self._parents = {nid: set() for nid in self._nodes}
@@ -571,8 +805,29 @@ class GraphStore:
                     self._mongo.upsert_node(node)
                 self._mongo.upsert_edges(self.get_all_edges())
 
+        pending = set(self.pending_deletions())
+        for nid in pending:
+            self._next_id = max(self._next_id, nid + 1)
+            self._detach(nid)
+        if pending:
+            for node in self._nodes.values():
+                node.causal_chain = [p for p in node.causal_chain if p not in pending]
         if self._nodes:
             self._next_id = max(self._next_id, max(self._nodes) + 1)
+            self._legacy = data.get("legacy_access")
+            if "legacy_access" not in data:
+                # Older mem_search versions did not track hits. Give those
+                # nodes a full observation window before trusting a zero.
+                self._legacy = [self._next_id, time.time_ns() + RECENT]
+            if self._access_file.exists():
+                for key, values in json.loads(self._access_file.read_text()).items():
+                    node = self._nodes.get(int(key))
+                    if node and node.created_at == values[0]:
+                        node.access_count = max(node.access_count, values[1])
+                        node.last_access = max(node.last_access, values[2])
+                        self._hits[key] = values
+            if "legacy_access" not in data:
+                self._write_snapshot()
             grids = [n for n in self._nodes.values() if n.is_pose_grid]
             for node in grids:
                 node.embedding = []

@@ -1,12 +1,60 @@
 """Tests for core.fusion — RRF + weighted linear fusion + router dispatch."""
 
+import asyncio
 import sys, os
+from unittest.mock import Mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from memory_service.core.fusion import (
     reciprocal_rank_fusion, rank_from_scores, weighted_linear_fusion, fuse,
-    mark_ambiguous, RRF_K,
+    FusedSearch, mark_ambiguous, RRF_K,
 )
+from memory_service.core.types import MemoryNode, NodeType, TagSet
+from memory_service.storage.graph_store import GraphStore
+from memory_service.storage.tag_index import TagIndex
+from memory_service.storage.vector_store import VectorStore
+
+
+def test_fused_hits_only_count_returned_nodes_once(tmp_path):
+    graph = GraphStore(str(tmp_path))
+    tags, vectors = TagIndex(), VectorStore(embedding_enabled=False)
+    for label in ("cup", "plate"):
+        node = MemoryNode(summary=f"red {label}", tags=TagSet(objects_present=[label]),
+                          node_type=NodeType.OBJECT_OBSERVATION)
+        graph.add_node(node)
+        tags.insert(node.node_id, node.tags)
+        vectors.insert(node.node_id, [], node.summary)
+    search = FusedSearch(graph=graph, tags=tags, vectors=vectors)
+    options = dict(top_k=1, routes=["keyword", "tag"])
+    asyncio.run(search.search("red cup", record_access=False, **options))
+    assert all(n.access_count == 0 for n in graph.get_nodes(graph.all_ids()))
+    result = asyncio.run(search.search("red cup", **options))["results"]
+    assert len(result) == 1 and set(result[0]["route_scores"]) == {"keyword", "tag"}
+    cup, plate = GraphStore(str(tmp_path)).get_nodes(graph.all_ids())
+    assert cup.summary == "red cup" and cup.access_count == 1 and cup.last_access > 0
+    assert plate.access_count == 0 and plate.last_access == 0
+
+
+def test_deleted_hits_never_occupy_a_result_slot(tmp_path, monkeypatch):
+    graph = GraphStore(str(tmp_path))
+    nid = graph.add_node(MemoryNode(summary="cup", node_type=NodeType.OBJECT_OBSERVATION))
+    monkeypatch.setattr(graph, "pending_deletions", lambda: [123])
+    milvus = Mock()
+    milvus.search.return_value = [{"doc_id": "456", "score": .9}, {"doc_id": str(nid), "score": .8}]
+    search = FusedSearch(graph=graph, milvus=milvus, bge=Mock(encode=Mock(return_value=[1.])))
+    options = dict(top_k=1, routes=["vector"], domain="scene")
+    result = asyncio.run(search.search("cup", **options))["results"]
+    assert milvus.search.call_args.kwargs["exclude_scene_ids"] == [123]
+    assert [r["doc_id"] for r in result] == [str(nid)]
+
+    record = graph.record_access
+
+    def delete_before_counting(ids):
+        graph.remove_node(nid)
+        return record(ids)
+
+    monkeypatch.setattr(graph, "record_access", delete_before_counting)
+    assert asyncio.run(search.search("cup", **options))["results"] == []
 
 
 class TestReciprocalRankFusion:

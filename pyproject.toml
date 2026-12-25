@@ -38,6 +38,7 @@ package = false
 exclude = ["services/verifier"]
 members = [
     "pylib/*",        # shared Python libs (robonix-api, …)
+    "tools/record",
     "system/scene",   # only Python-implemented system component today
     "system/chronos/clock", # optional Python bindings for the Rust clock library
     "services/client_gateway",

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MulanPSL-2.0
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robonix-record"
+version = "0.1.0"
+description = "Record live Robonix sensor streams directly into a dataset."
+requires-python = ">=3.10"
+dependencies = ["robonix-api", "av>=16,<17", "numpy>=1.26", "Pillow>=10", "PyYAML>=6"]
+
+[project.scripts]
+robonix-record = "robonix_record.cli:main"
+
+[tool.uv.sources]
+robonix-api = { workspace = true }
+
+[tool.setuptools.packages.find]
+include = ["robonix_record*"]

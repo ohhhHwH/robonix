@@ -1,0 +1,11 @@
+# The lite model's Soma ID differs from the deployment's primitive names.
+robot_id: tiago_webots
+providers:
+  - tiago_camera
+  - tiago_chassis
+  - tiago_lidar
+required:
+  - tiago_camera:camera/rgb
+  - tiago_camera:camera/depth
+  - tiago_lidar:lidar/lidar
+  - tiago_chassis:chassis/odom

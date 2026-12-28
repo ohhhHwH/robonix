@@ -1,0 +1,24 @@
+# Use --config with the Webots TIAGo deployment. Omit max_hz for full rate.
+robot_id: tiago_webots
+providers: [tiago_camera, tiago_chassis, tiago_lidar, tiago_health]
+required:
+  - tiago_camera:camera/rgb
+  - tiago_camera:camera/depth
+  - tiago_chassis:chassis/odom
+  - tiago_lidar:lidar/lidar
+include: [tiago_health:health/stream]
+auxiliary: true
+options:
+  tiago_camera:camera/rgb:
+    rgb_format: mp4
+    max_hz: 15
+  tiago_camera:camera/depth:
+    depth_unit: mm
+    png_compress_level: 3
+    max_hz: 5
+  tiago_chassis:chassis/odom:
+    max_hz: 20
+  tiago_lidar:lidar/lidar:
+    max_hz: 5
+  tiago_health:health/stream:
+    max_hz: 1

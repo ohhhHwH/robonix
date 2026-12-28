@@ -96,8 +96,40 @@ class TestWriters(TestCase):
             np.testing.assert_array_equal(saved, [[1250, 65535]])
         msg.encoding, msg.step, msg.data = "32FC1", 8, struct.pack(">ff", 1.25, float("nan"))
         second = writer.write_sample(msg, 2, 2)
-        np.testing.assert_array_equal(np.load(writer.directory / second["path"]), [[1.25, np.nan]])
-        self.assertEqual([r["unit"] for r in self.rows("camera/depth/depth_index.csv")], ["mm", "m"])
+        with Image.open(writer.directory / second["path"]) as saved:
+            np.testing.assert_array_equal(saved, [[1250, 0]])
+        rows = self.rows("camera/depth/depth_index.csv")
+        self.assertEqual([r["source_encoding"] for r in rows], ["16UC1", "32FC1"])
+        self.assertEqual([(r["encoding"], r["step"], r["unit"]) for r in rows], [("16UC1", "4", "mm")] * 2)
+        self.assertEqual(rows[1]["source_step"], "8")
+        self.assertEqual(rows[1]["source_is_bigendian"], "1")
+
+    def test_depth_rounds_millimetres_and_masks_invalid_values(self):
+        writer = self.writer("camera/depth", depth_unit="mm")
+        data = struct.pack("<5f4x5f4x", 1.2344, 1.2346, 65.535, 65.536, 0.0001,
+                           0, -1, np.inf, -np.inf, np.nan)
+        msg = Msg(width=5, height=2, encoding="32FC1", data=data, step=24, is_bigendian=0, header=self.header)
+        item = writer.write_sample(msg, 1, 7)
+        path = writer.directory / item["path"]
+        # Check the PNG bit depth and colour type independently of Pillow's decoded mode.
+        self.assertEqual(path.read_bytes()[24:26], bytes([16, 0]))
+        with Image.open(path) as saved:
+            self.assertEqual(saved.format, "PNG")
+            np.testing.assert_array_equal(saved, [[1234, 1235, 65535, 0, 0], [0] * 5])
+
+    def test_raw_depth_preserves_original_values_and_units(self):
+        writer = self.writer("camera/depth", depth_unit="raw")
+        for i, (encoding, pixels) in enumerate([
+            ("32FC1", np.array([[1.23456, np.nan, np.inf]], dtype=">f4")),
+            ("16UC1", np.array([[0, 1250, 65535]], dtype=">u2")),
+        ], 1):
+            msg = Msg(width=3, height=1, encoding=encoding, data=pixels.tobytes(), step=pixels.nbytes,
+                      is_bigendian=1, header=self.header)
+            item = writer.write_sample(msg, i, i)
+            saved = np.load(writer.directory / item["path"], allow_pickle=False)
+            self.assertEqual(saved.dtype, pixels.dtype)
+            np.testing.assert_array_equal(saved, pixels)
+        self.assertEqual([r["unit"] for r in self.rows("camera/depth/depth_index.csv")], ["m", "raw"])
 
     def test_scan_retains_invalid_beams_and_seconds(self):
         writer = self.writer("lidar/lidar")

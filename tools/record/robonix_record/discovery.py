@@ -11,7 +11,7 @@ from uuid import uuid4
 import yaml
 from robonix_api import Kind, LifecycleState, Transport
 
-from .writers import CALIBRATION, SUPPORTED
+from .writers import CALIBRATION, DEPTH_PNG_LEVEL, SUPPORTED
 
 _SOMA = "robonix/system/soma/get_yaml"
 _PREFIX = "robonix/primitive/"
@@ -111,19 +111,42 @@ def resolve_body(atlas, manifest: Path, config: dict) -> dict:
 
 
 def _selectors(provider, suffix):
-    return {suffix, _PREFIX + suffix, f"{provider}:{suffix}", f"{provider}:{_PREFIX}{suffix}"}
+    return _PREFIX + suffix, suffix, f"{provider}:{_PREFIX}{suffix}", f"{provider}:{suffix}"
+
+
+def _validate_rates(settings, providers):
+    if not isinstance(settings, dict):
+        raise ValueError("options must be a mapping")
+    for selector, options in settings.items():
+        if not isinstance(selector, str) or not isinstance(options, dict):
+            raise ValueError("Each stream selector must name a mapping of options")
+        if "max_hz" not in options:
+            continue
+        pid, qualified, suffix = selector.rpartition(":")
+        contract = _PREFIX + suffix.removeprefix(_PREFIX)
+        if contract not in SUPPORTED or (qualified and pid not in providers):
+            raise ValueError(f"Unknown stream selector for max_hz: {selector}")
+        if contract == _PREFIX + "audio/mic" or contract in CALIBRATION:
+            raise ValueError(f"{selector} must be recorded continuously. Remove max_hz")
+        hz = options["max_hz"]
+        if type(hz) not in (int, float) or not 0 < hz <= 1_000_000_000:
+            raise ValueError(f"{selector} max_hz must be a positive number up to 1 GHz")
 
 
 def _stream_options(settings, pid, suffix):
-    options = {**settings.get(suffix, {}), **settings.get(f"{pid}:{suffix}", {})}
+    options = {}
+    for key in _selectors(pid, suffix):
+        options.update(settings.get(key, {}))
     unknown = options.keys() - {
         "audio_encoding", "sample_rate", "channels", "depth_unit", "png_compress_level", "rgb_format",
-        "domain_id", "schema_version",
+        "domain_id", "schema_version", "max_hz",
     }
     if unknown:
         raise ValueError(f"Unknown options for {pid}:{suffix}: {sorted(unknown)}")
     if options.get("depth_unit", "mm") not in ("mm", "raw"):
         raise ValueError("depth_unit must be mm or raw")
+    if suffix == "camera/depth" and options.setdefault("depth_unit", "mm") == "mm":
+        options.setdefault("png_compress_level", DEPTH_PNG_LEVEL)
     if suffix == "camera/rgb" and options.setdefault("rgb_format", "mp4") not in ("mp4", "png"):
         raise ValueError("rgb_format must be mp4 or png")
     level = options.get("png_compress_level", 1)
@@ -156,6 +179,8 @@ def _reason(contract, suffix, config, included, excluded, required):
 def discover_streams(atlas, body: dict, config: dict) -> tuple[list[Binding], list[dict]]:
     """Propagate query failures so an unavailable catalog cannot retire live streams."""
     included, excluded, required = (_names(config, key) for key in ("include", "exclude", "required"))
+    settings = config.get("options", {})
+    _validate_rates(settings, body["providers"])
     contracts = {c.id: c for c in atlas.list_contracts("", timeout=_TIMEOUT, raise_on_error=True)}
     providers = atlas.query(kind=Kind.PRIMITIVE, timeout=_TIMEOUT, raise_on_error=True)
     selected = set(body["providers"])
@@ -172,12 +197,12 @@ def discover_streams(atlas, body: dict, config: dict) -> tuple[list[Binding], li
         # Include calibration on the same provider as the selected image.
         selection = included.copy()
         for image in ("camera/rgb", "camera/depth"):
-            keys = _selectors(pid, image)
+            keys = set(_selectors(pid, image))
             if _PREFIX + image in outputs and keys & (included | required) and not keys & excluded:
                 selection.update(CALIBRATION)
         for cid, alternatives in sorted(outputs.items()):
             suffix = cid.removeprefix(_PREFIX)
-            selectors = _selectors(pid, suffix)
+            selectors = set(_selectors(pid, suffix))
             contract = contracts.get(cid)
             reason = _reason(
                 contract, suffix, config, selectors & selection, selectors & excluded, selectors & required,
@@ -185,7 +210,7 @@ def discover_streams(atlas, body: dict, config: dict) -> tuple[list[Binding], li
             cap = alternatives.get(Transport.GRPC)
             if suffix not in _AUXILIARY:
                 cap = alternatives.get(Transport.ROS2, cap)
-            options = _stream_options(config.get("options", {}), pid, suffix)
+            options = _stream_options(settings, pid, suffix)
             if cap is None:
                 reason = reason or "No supported transport"
             if suffix == "clock/watch_status" and not options.get("domain_id"):

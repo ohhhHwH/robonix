@@ -7,6 +7,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
+from fractions import Fraction
 from uuid import uuid4
 
 from .writers import CALIBRATION, select_writer, validate_sample
@@ -53,6 +54,10 @@ class _Stream:
         self.last_ns = time.monotonic_ns()
         self.ready = False
         self.calibration = None
+        self.rate = Fraction(str(binding.options.get("max_hz", 0)))
+        self.last_sequence = None
+        self.last_stamp = None
+        self.clock_reset = ""
         self.stopped = threading.Event()
         self.queue = queue.Queue(maxsize=recorder.queue_size)
         self.pending = 0
@@ -117,14 +122,34 @@ class _Stream:
     def _enqueue(self, sample):
         owner = self.owner
         if self.sid not in owner.dataset.stats:
-            owner.dataset.stats[self.sid] = Counter(received=0, written=0, dropped=0, failed=0)
+            owner.dataset.stats[self.sid] = Counter(received=0, written=0, rate_limited=0, dropped=0, failed=0)
         counts = owner.dataset.stats[self.sid]
         counts["received"] += 1
+        elapsed = sample.steady_ns - owner.dataset.start_ns
+        # Check the original stream even when the next sample will be skipped.
+        sequence = getattr(sample.message, "sequence", None)
+        if self.last_sequence is not None and sequence != self.last_sequence + 1:
+            counts["sequence_gaps"] += 1
+            counts.setdefault("first_sequence_gap", f"{self.last_sequence} -> {sequence}")
+            counts.setdefault("first_sequence_gap_ns", elapsed)
+        self.last_sequence = sequence
+        stamp = sample.source_ns
+        if stamp is not None:
+            if self.last_stamp is not None and stamp < self.last_stamp:
+                self.clock_reset = f"{self.last_stamp} -> {stamp}"
+            self.last_stamp = stamp
+
+        if self.rate:
+            # Anchor windows to session start so input jitter cannot accumulate drift.
+            slot = elapsed * self.rate.numerator // (1_000_000_000 * self.rate.denominator)
+            if slot <= owner.last_slots.get(self.sid, -1):
+                counts["rate_limited"] += 1
+                return
+            owner.last_slots[self.sid] = slot
         size = _payload_size(sample.message)
         if (self.queue.full() or self.pending + size > owner.stream_bytes
                 or owner.pending + size > owner.total_bytes):
             counts["dropped"] += 1
-            elapsed = sample.steady_ns - owner.dataset.start_ns
             counts.setdefault("first_drop_ns", elapsed)
             counts["last_drop_ns"] = elapsed
             if self.binding.required:
@@ -133,24 +158,20 @@ class _Stream:
         self.pending += size
         owner.pending += size
         counts["peak_queue_bytes"] = max(counts["peak_queue_bytes"], self.pending)
-        self.queue.put_nowait((counts["received"], sample, size))
+        number = counts["received"] - counts["rate_limited"]
+        self.queue.put_nowait((number, sample, size, self.clock_reset))
+        self.clock_reset = ""
 
     def _write(self):
         writer = None
-        last_stamp = None
-        last_sequence = None
         while (item := self.queue.get()) is not None:
-            number, sample, size = item
+            number, sample, size, clock_reset = item
             dataset = self.owner.dataset
             counts = dataset.stats[self.sid]
             try:
                 stamp = sample.source_ns
-                sequence = getattr(sample.message, "sequence", None)
-                if last_sequence is not None and sequence != last_sequence + 1:
-                    dataset.event("sequence_gap", self.sid, f"{last_sequence} -> {sequence}", problem=True)
-                last_sequence = sequence
-                if stamp is not None and last_stamp is not None and stamp < last_stamp:
-                    dataset.event("clock_regression", self.sid, f"{last_stamp} -> {stamp}")
+                if clock_reset and writer is not None:
+                    dataset.event("clock_regression", self.sid, clock_reset)
                     writer.finish_part()
                     writer = None
                 if writer is None:
@@ -159,7 +180,6 @@ class _Stream:
                 location = writer.write_sample(sample.message, number, stamp or sample.unix_ns,
                                                steady_ns=sample.steady_ns)
                 dataset.append_index(self.binding, part, directory, number, sample, location)
-                last_stamp = stamp
                 counts["written"] += 1
             except Exception as exc:  # noqa: BLE001 - writer failures must not strand the queue
                 counts["failed"] += 1
@@ -204,6 +224,7 @@ class Recorder:
         self.atlas = atlas
         self.consumer_id = f"record/{uuid4().hex}"
         self.streams = {}
+        self.last_slots = {}
         self.queue_size = queue_size
         self.stream_bytes = stream_bytes
         self.total_bytes = total_bytes

@@ -28,7 +28,7 @@ robonix-record --manifest "$manifest" --config "$config" --output /data/office-0
 robonix-record --read /data/office-001 --start-ns 3000000000 --end-ns 3200000000
 ```
 
-Choose a new output directory for each session. The duration starts after preflight. Omit `--duration` to record until Ctrl+C or SIGTERM. A missing required stream prevents startup. The recorder exits with a nonzero status on an incomplete recording. Check disk capacity first. At 50 Hz, 640 × 480 float32 depth alone needs about 61 MB/s.
+Choose a new output directory for each session. The duration starts after preflight. Omit `--duration` to record until Ctrl+C or SIGTERM. A missing required stream prevents startup. The recorder exits with a nonzero status on an incomplete recording. Check disk capacity first. At 50 Hz, uncompressed 640 × 480 float32 depth alone needs about 61 MB/s.
 
 To record motion in Webots, start the recorder without a duration. Wait for the recording message, then submit a navigation task to Pilot with `rbnx ask --json` in a second terminal. Use a reachable goal on the active map. Keep recording until Pilot reports the navigation result and odometry shows the robot has stopped. Press Ctrl+C in the recorder terminal to finalize the video. The recorder never issues motion commands.
 
@@ -36,7 +36,13 @@ To record motion in Webots, start the recorder without a duration. Wait for the 
 
 Each RGB camera writes H.264 video directly to `streams/<stream_id>/part_000/video.mp4`. After stopping, open the file in a video player. Use `video_frame` (zero-based) and `video_pts_us` (microseconds from the first frame of this part) in `images_index.csv` or `time_index.csv` to locate a frame. Presentation times follow the monotonic receive intervals. Repeated device timestamps remain in the index. A new part starts at frame zero.
 
-H.264 applies lossy compression and discards alpha. Choose `rgb_format: png` for lossless individual images. Depth samples always retain their own numeric format. Closing an MP4 flushes the encoder and checks the container's frame count against the index before publishing the session.
+H.264 applies lossy compression and discards alpha. Choose `rgb_format: png` for lossless individual images. Closing an MP4 flushes the encoder and checks the container's frame count against the index before publishing the session.
+
+## Read depth
+
+By default, `depth_unit: mm` writes single-channel 16-bit PNG files at one millimetre per unit. The recorder rounds float32 metres to the nearest millimetre. Nonfinite values and results outside 1–65,535 mm become zero. Skip zero pixels before dividing by 1,000 to recover metres. PNG preserves the rounded integers exactly. `png_compress_level` defaults to 3 for depth and accepts 0–9.
+
+Use `depth_unit: raw` for the original values in NPY files, including float32 metres with their invalid values or integer samples with unconfirmed units. To read existing and new recordings, follow each path and unit in `depth_index.csv`. For PNG, `encoding`, `step` and `is_bigendian` describe a packed little-endian `16UC1` buffer after decoding. The `source_*` columns describe the sensor message.
 
 ## Select streams
 
@@ -57,15 +63,35 @@ options:
     depth_unit: mm
 ```
 
-Use `depth_unit: raw` for integer depth without confirmed millimetre units. Float32 depth stays in metres. Instance-specific options override per-contract options. A provider exposing the same stream over ROS 2 and gRPC is recorded once, preferring ROS 2. Distinct providers have separate directories.
+Instance-specific options override per-contract options. A provider exposing the same stream over ROS 2 and gRPC is recorded once, preferring ROS 2. Distinct providers have separate directories.
+
+## Limit the recording rate
+
+Set `max_hz` under a stream's `options` to keep the first sample in each receive-time window of 1 / `max_hz` seconds. Windows start at the session origin. Empty windows stay empty. The recorder keeps the original timestamps and leaves the publisher and other subscribers running at their usual rates. Matching limits on RGB and depth do not guarantee matched frames. Align the samples by timestamp.
+
+```yaml
+options:
+  camera/rgb:
+    max_hz: 15
+  rear_camera:camera/rgb:
+    max_hz: 7.5
+```
+
+Use a positive number. Omit `max_hz` to keep the source rate, or use `exclude` to disable a stream. Audio chunks and camera calibration must remain continuous. The recorder rejects rate limits on those streams.
+
+The [Webots rate example](examples/webots-rates.yaml) records RGB at up to 15 Hz, depth and lidar at 5 Hz, odometry at 20 Hz and optional health at 1 Hz. Check the resolved limits with `--preflight`.
+
+```bash
+robonix-record --manifest robots/pal-tiago/deploy/webots/robonix_manifest.yaml --config tools/record/examples/webots-rates.yaml --output /data/office-limited --duration 60
+```
 
 ## Inspect and verify
 
 - `dataset_manifest.yaml` appears only after the recording finishes and file and count checks pass. `meta.yaml` records the robot and clock origin. `streams.yaml` maps stream IDs and parts to providers, contracts, registration IDs, transport settings and time descriptors.
-- `streams/` contains per-stream parts. RGB uses MP4 by default. Integer millimetre depth uses PNG, float or raw depth uses NPY, scans use NPZ, and point clouds use binary PCD. Tables use CSV or JSONL. `calibration/` stores the active parameters and subsequent revisions.
+- `streams/` contains per-stream parts. RGB uses MP4 by default. Millimetre depth uses PNG, raw depth uses NPY, scans use NPZ, and point clouds use binary PCD. Tables use CSV or JSONL. `calibration/` stores the active parameters and subsequent revisions.
 - `time_index.csv` links each received and saved sample to its file, data row or audio byte range. Table rows start at one after the header. Audio offsets count payload bytes. The default read window uses monotonic nanoseconds since recording started, including its start and excluding its end. Audio blocks that overlap the window include clip offsets. Image rows include the calibration paths known at receipt.
 - `source_ns` retains the original timestamp when available. `--domain-id` selects source time in a declared clock domain. Do not compare unlabelled device clocks across streams. A clock regression or reconnection starts a new part.
-- `recording_events.jsonl` records interruptions and errors. `qc.json` counts received, written, dropped and failed samples per stream. These counts cover the recorder's input. To check for upstream loss, compare with source sequence numbers or an independent subscriber.
+- `recording_events.jsonl` records interruptions and errors. In `qc.json`, `received = written + rate_limited + dropped + failed` per stream. Intentional skips count as `rate_limited`. Queue overflow counts as `dropped` and invalidates the recording. The recorder checks source sequence numbers before applying rate limits and reports any gaps in `sequence_gaps`. For streams without sequence numbers, use an independent subscriber to check for upstream loss.
 
 The recorder polls Atlas every two seconds by default. It keeps working connections during query outages. Per-stream queues hold at most 128 waiting samples by default. The estimated payload limits are 64 MiB per stream and 512 MiB in total. Overflow drops new samples and invalidates the session. Overflow on a required stream also triggers early shutdown. The default disk reserve is 256 MiB. Run `robonix-record --help` to adjust these limits.
 

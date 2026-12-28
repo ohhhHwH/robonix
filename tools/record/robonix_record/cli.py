@@ -44,7 +44,9 @@ def _preflight(recorder, timeout, stopped):
     failures = []
     for stream in streams:
         reason = stream.error or ("" if stream.ready else "First sample timed out")
-        print(f"{stream.sid}: {reason or 'ready'}", file=sys.stderr)
+        hz = stream.binding.options.get("max_hz")
+        limit = f" (max {hz} Hz)" if hz else ""
+        print(f"{stream.sid}: {reason or 'ready'}{limit}", file=sys.stderr)
         if reason and stream.binding.required:
             failures.append(stream.sid)
     if failures:

@@ -52,10 +52,10 @@ class Dataset:
         self.meta.update(start_unix_ns=time.time_ns(), start_monotonic_ns=self.start_ns)
         _publish(self.root / "meta.yaml", self.meta)
 
-    def event(self, kind, stream_id="", detail="", *, problem=False):
+    def event(self, kind, stream_id="", detail="", *, problem=False, elapsed_ns=None):
         with self.lock:
             item = {"event": kind, "stream_id": stream_id, "detail": str(detail),
-                    "elapsed_ns": time.monotonic_ns() - self.start_ns}
+                    "elapsed_ns": time.monotonic_ns() - self.start_ns if elapsed_ns is None else elapsed_ns}
             if problem:
                 self.problem_count += 1
                 if len(self.problems) < 50:
@@ -109,8 +109,11 @@ class Dataset:
                     break
                 indexed[row["stream_id"]] += 1
         for sid, counts in self.stats.items():
-            if counts["received"] != counts["written"] + counts["failed"] + counts["dropped"]:
+            if counts["received"] != sum(counts[k] for k in ("written", "rate_limited", "failed", "dropped")):
                 self.event("count_mismatch", sid, problem=True)
+            if counts["sequence_gaps"]:
+                self.event("sequence_gap", sid, counts["first_sequence_gap"], problem=True,
+                           elapsed_ns=counts["first_sequence_gap_ns"])
             if indexed[sid] != counts["written"]:
                 self.event("index_mismatch", sid, problem=True)
             if counts["dropped"]:

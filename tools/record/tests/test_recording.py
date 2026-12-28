@@ -79,6 +79,67 @@ class RecordingTest(TestCase):
         self.recorder.stop_streams()
         return self.dataset.finalize_session(self.recorder.stop_ns)
 
+    def test_per_stream_limits_preserve_index_and_video_timing(self):
+        rgb, imu = self.connect(binding("camera/rgb", options={"max_hz": 15}),
+                                binding("imu/imu", options={"max_hz": 0.5}))
+        frame = Msg(header=header(1), width=16, height=16, encoding="rgb8", step=48,
+                    data=bytes(16 * 48), is_bigendian=False)
+        rgb.callback(frame)
+        self.start()
+        for i in range(101):
+            with patch("robonix_record.streams.time.monotonic_ns",
+                       return_value=self.dataset.start_ns + i * 20_000_000):
+                rgb.callback(frame)
+                imu.callback(Msg(header=header(i), sequence=i))
+        qc = self.finish()
+        self.assertTrue(qc["complete"])
+        rows = read_window(self.root, 0, 3_000_000_000)
+        for sid, expected in (("camera_rgb", 31), ("imu_imu", 2)):
+            stats = qc["streams"][sid]
+            self.assertEqual(stats["received"], 101)
+            self.assertEqual(stats["written"], expected)
+            self.assertEqual(stats["rate_limited"], 101 - expected)
+            self.assertEqual(stats["dropped"], 0)
+            saved = [r for r in rows if r["stream_id"] == sid]
+            self.assertEqual([int(r["sample_id"]) for r in saved], list(range(1, expected + 1)))
+        video = [r for r in rows if r["stream_id"] == "camera_rgb"]
+        self.assertEqual([int(r["video_pts_us"]) for r in video[:4]], [0, 80000, 140000, 200000])
+        self.assertEqual([r["sequence"] for r in rows if r["stream_id"] == "imu_imu"], ["0", "100"])
+
+    def test_skipped_sample_still_detects_sequence_gap(self):
+        imu, = self.connect(binding("imu/imu", options={"max_hz": 1}))
+        self.start()
+        for i in (1, 3):
+            with patch("robonix_record.streams.time.monotonic_ns", return_value=self.dataset.start_ns + i):
+                imu.callback(Msg(sequence=i))
+        qc = self.finish()
+        self.assertFalse(qc["complete"])
+        self.assertEqual(qc["problems"][0]["event"], "sequence_gap")
+        self.assertEqual(qc["problems"][0]["elapsed_ns"], 3)
+
+    def test_reconnect_does_not_reset_the_recording_window(self):
+        b = binding("imu/imu", options={"max_hz": 0.5})
+        old, = self.connect(b)
+        self.start()
+        old.callback(Msg(header=header(1)))
+        new, = self.connect(replace(b, registration_id="new"))
+        with patch("robonix_record.streams.time.monotonic_ns", return_value=self.dataset.start_ns + 10**9):
+            new.callback(Msg(header=header(2)))
+        with patch("robonix_record.streams.time.monotonic_ns", return_value=self.dataset.start_ns + 2 * 10**9):
+            new.callback(Msg(header=header(3)))
+        self.assertTrue(self.finish()["complete"])
+        rows = read_window(self.root, 0, 3 * 10**9)
+        self.assertEqual([(r["part_id"], r["source_ns"]) for r in rows], [("0", "1"), ("1", "3")])
+
+    def test_skipped_reset_starts_a_new_part_at_next_saved_sample(self):
+        imu, = self.connect(binding("imu/imu", options={"max_hz": 1}))
+        self.start()
+        for elapsed, stamp in [(0, 100), (5, 0), (10, 50), (3_000_000_000, 200)]:
+            with patch("robonix_record.streams.time.monotonic_ns", return_value=self.dataset.start_ns + elapsed):
+                imu.callback(Msg(header=header(stamp)))
+        self.assertTrue(self.finish()["complete"])
+        self.assertEqual([r["part_id"] for r in read_window(self.root, 0, 4_000_000_000)], ["0", "1"])
+
     def test_multirate_window_retains_all_samples_and_overlapping_audio(self):
         names = ("camera/rgb", "camera/depth", "lidar/lidar", "imu/imu",
                  "chassis/odom", "arm/joint_states", "audio/mic")

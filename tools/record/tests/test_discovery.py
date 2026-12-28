@@ -71,6 +71,8 @@ class DiscoveryTest(TestCase):
         self.assertEqual(len(streams), 5)
         self.assertEqual(sum(s.required for s in streams), 4)
         self.assertEqual({s.provider_id for s in streams}, set(config["providers"]))
+        depth = next(s for s in streams if s.contract_id.endswith("/camera/depth"))
+        self.assertEqual(depth.options, {"depth_unit": "mm", "png_compress_level": 3})
 
     def test_explicit_ownership_is_required_without_soma(self):
         config = {"soma": False, "robot_id": "tiago_webots"}
@@ -80,6 +82,23 @@ class DiscoveryTest(TestCase):
         body = resolve_body(self.atlas, MANIFEST, dict(config, providers=["tiago_camera"]))
         self.assertEqual(body["providers"], ["tiago_camera"])
         self.atlas.query.assert_not_called()
+
+    def test_rate_limits_override_by_instance(self):
+        body = {"providers": ["front", "rear"]}
+        self.atlas.query.return_value = [device(pid, "camera/rgb") for pid in body["providers"]]
+        options = {"camera/rgb": {"max_hz": 15}, "rear:camera/rgb": {"max_hz": 0.5}}
+        streams, _ = discover_streams(self.atlas, body, {"options": options})
+        self.assertEqual([s.options["max_hz"] for s in streams], [15, 0.5])
+
+    def test_reject_invalid_or_unsafe_limits(self):
+        body = {"providers": ["device"]}
+        self.atlas.query.return_value = [device("device", "camera/rgb", "camera/intrinsics", "audio/mic")]
+        for rate in (0, -1, True, None, "5", float("inf"), float("nan")):
+            with self.subTest(rate=rate), self.assertRaisesRegex(ValueError, "max_hz"):
+                discover_streams(self.atlas, body, {"options": {"camera/rgb": {"max_hz": rate}}})
+        for name in ("camera/intrinsics", "audio/mic", "camera/deph", "typo:camera/depth"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "max_hz"):
+                discover_streams(self.atlas, body, {"options": {name: {"max_hz": 1}}})
 
     def test_reject_misspelled_scope_and_unknown_options(self):
         with self.assertRaisesRegex(ValueError, "Unknown recording settings"):

@@ -54,6 +54,7 @@ _COLORS = {"rgb8": "RGB", "bgr8": "BGR", "rgba8": "RGBA", "bgra8": "BGRA", "mono
 _VIDEO_FORMATS = {"rgb8": "rgb24", "bgr8": "bgr24", "rgba8": "rgba", "bgra8": "bgra", "mono8": "gray"}
 _VIDEO_TIME_BASE = Fraction(1, 1_000_000)
 _DEPTH = {"16uc1": "u2", "mono16": "u2", "32fc1": "f4"}
+DEPTH_PNG_LEVEL = 3
 _POINT_TYPES = {1: "i1", 2: "u1", 3: "i2", 4: "u2", 5: "i4", 6: "u4", 7: "f4", 8: "f8"}
 
 
@@ -94,6 +95,16 @@ def _image_layout(msg, depth):
     if h < 1 or w < 1 or step < w * channels * dtype.itemsize or len(msg.data) != h * step:
         raise ValueError("Image dimensions or row stride do not match its payload")
     return dtype
+
+
+def _millimetres(pixels):
+    if pixels.dtype.kind != "f":
+        return pixels.astype(np.uint16, copy=False)
+    # Round the received float32 value before narrowing. Zero marks invalid depth.
+    mm = np.multiply(pixels, 1000, dtype=np.float64)
+    np.rint(mm, out=mm)
+    mm[~((mm >= 1) & (mm <= 65535))] = 0
+    return mm.astype(np.uint16)
 
 
 def _cloud_layout(msg):
@@ -255,29 +266,34 @@ class _Writer:
         depth = self.name == "camera/depth"
         dtype = _image_layout(msg, depth)
         folder = "depth" if depth else "images"
-        unit = ""
+        layout = dict(encoding=msg.encoding, step=msg.step, is_bigendian=msg.is_bigendian, unit="")
+        suffix = "png"
         if depth:
-            unit = "m" if dtype.kind == "f" else self.options.get("depth_unit", "mm")
             pixels = np.ndarray((msg.height, msg.width), dtype, buffer=bytes(msg.data),
                                 strides=(msg.step, dtype.itemsize))
-        suffix = "npy" if unit in ("m", "raw") else "png"
+            layout.update(source_encoding=msg.encoding, source_step=msg.step, source_is_bigendian=msg.is_bigendian)
+            if self.options.get("depth_unit", "mm") == "raw":
+                suffix = "npy"
+                layout.update(unit="m" if dtype.kind == "f" else "raw", step=msg.width * dtype.itemsize)
+            else:
+                pixels = _millimetres(pixels)
+                layout.update(encoding="16UC1", step=msg.width * 2, is_bigendian=0, unit="mm")
         relative = f"{folder}/{sample_id:06d}.{suffix}"
         (self.directory / folder).mkdir(exist_ok=True)
         with (self.directory / relative).open("xb") as out:
             if suffix == "npy":
                 np.save(out, pixels, allow_pickle=False)
+            elif depth:
+                Image.fromarray(pixels).save(out, format="PNG", compress_type=zlib.Z_DEFAULT_STRATEGY,
+                                             compress_level=self.options.get("png_compress_level", DEPTH_PNG_LEVEL))
             else:
-                if depth:
-                    image = Image.fromarray(pixels.astype(np.uint16, copy=False))
-                else:
-                    raw = _COLORS[msg.encoding.lower()]
-                    mode = raw.replace("BGR", "RGB")
-                    image = Image.frombytes(mode, (msg.width, msg.height), bytes(msg.data), "raw", raw, msg.step)
+                raw = _COLORS[msg.encoding.lower()]
+                mode = raw.replace("BGR", "RGB")
+                image = Image.frombytes(mode, (msg.width, msg.height), bytes(msg.data), "raw", raw, msg.step)
                 # Skip the match search to keep up with high-rate uncompressed camera output.
                 level = self.options.get("png_compress_level", 1)
                 image.save(out, format="PNG", compress_level=level, compress_type=zlib.Z_HUFFMAN_ONLY)
-        return {"file_path": relative, "width": msg.width, "height": msg.height, "encoding": msg.encoding,
-                    "step": msg.step, "is_bigendian": msg.is_bigendian, "unit": unit}
+        return {"file_path": relative, "width": msg.width, "height": msg.height, **layout}
 
     def _write_lidar(self, msg, sample_id):
         cloud = self.name == "lidar/lidar3d"

@@ -1168,6 +1168,7 @@ listen: 127.0.0.1:50095
         "MEMGRAPH_LLM_API_KEY",
         "ROBONIX_CONFIG_PATH",
         "ROBONIX_LLM_METRICS_DIR",
+        "ROBONIX_RTDL_SOCKET",
         "RBNX_BOOT_ID",
         "UNUSED_PROVIDER_API_KEY",
         "UNRELATED_CREDENTIAL",
@@ -1227,6 +1228,7 @@ listen: 127.0.0.1:50095
             std::env::set_var("UNUSED_PROVIDER_API_KEY", "unused");
             std::env::set_var("UNRELATED_CREDENTIAL", "unused");
             std::env::set_var("RBNX_BOOT_ID", "test-boot");
+            std::env::set_var("ROBONIX_RTDL_SOCKET", "/run/user/1000/pilot.sock");
             std::env::set_var("ROBONIX_LLM_METRICS_DIR", "/tmp/llm-metrics");
         }
         for (explicit_key, config, expected_key) in [
@@ -1248,6 +1250,7 @@ listen: 127.0.0.1:50095
             cmd.arg("-c").arg(concat!(
                 "test \"$CAT_KEY\" = secret && ",
                 "test \"$RBNX_BOOT_ID\" = test-boot && ",
+                "test \"$ROBONIX_RTDL_SOCKET\" = /run/user/1000/pilot.sock && ",
                 "test \"$ROBONIX_LLM_METRICS_DIR\" = /tmp/llm-metrics && ",
                 "test \"$ROBONIX_LLM_KEY_ENVS\" = CAT_KEY && ",
                 "test -n \"$ROBONIX_LLM_CATALOG\" && test -n \"$PATH\" && ",
@@ -1955,6 +1958,7 @@ fn apply_pilot_catalog_env(cmd: &mut Command, catalog: &CatalogInfo) {
     let mut allowed: HashSet<&str> =
         include_str!("../../../../pylib/robonix-api/robonix_api/llm/runtime_env.txt")
             .split_whitespace()
+            .chain(["ROBONIX_RTDL_SOCKET"])
             .chain(key_envs.split(',').filter(|name| !name.is_empty()))
             .collect();
     // A key travels only with the endpoint it belongs to, so one component's

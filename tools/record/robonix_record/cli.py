@@ -67,10 +67,15 @@ def run_session(atlas, args, config, stopped):
     recorder = Recorder(atlas, queue_size=args.queue_size, stream_bytes=args.queue_mib << 20,
                         total_bytes=args.total_mib << 20)
     dataset = None
+    rtdl = None
     try:
         _prepare_ros(bindings)
         recorder.reconcile_streams(bindings, args.stall_timeout)
         _preflight(recorder, args.startup_timeout, stopped)
+        if args.rtdl_socket:
+            from .rtdl import RtdlCapture
+
+            rtdl = RtdlCapture(args.rtdl_socket, args.startup_timeout)
         if args.preflight:
             return {"robot_id": body["robot_id"], "ready": [
                 s.sid for s in recorder.streams.values() if s.ready and not s.error
@@ -79,12 +84,14 @@ def run_session(atlas, args, config, stopped):
         reserve = args.min_free_mib << 20
         if shutil.disk_usage(args.output.parent).free < reserve:
             raise RuntimeError("Not enough free space to start recording")
-        dataset = Dataset(args.output, body["robot_id"], skipped)
+        dataset = Dataset(args.output, body["robot_id"], skipped, rtdl=rtdl)
         recorder.start(dataset, args.duration)
+        if rtdl:
+            rtdl.start(dataset, recorder.stop_ns)
         print(f"Recording {body['robot_id']} into {args.output}", file=sys.stderr, flush=True)
         refresh_at = time.monotonic() + args.refresh
         check_space_at = time.monotonic() + 1
-        while not recorder.failed.is_set():
+        while not recorder.failed.is_set() and not (rtdl and rtdl.error):
             remaining = (recorder.stop_ns - time.monotonic_ns()) / 1e9
             if remaining <= 0 or stopped():
                 break
@@ -110,6 +117,8 @@ def run_session(atlas, args, config, stopped):
                 recorder.reconcile_streams(bindings, args.stall_timeout)
     finally:
         try:
+            if rtdl:
+                rtdl.close()
             # Detach this CLI's ROS node before destroying its subscriptions.
             # The SDK owns the spin thread and shuts its executor down last.
             if any(s.ready and s.binding.transport == "ros2" for s in recorder.streams.values()):
@@ -138,6 +147,8 @@ def _parser():
     parser.add_argument("--domain-id", help="Read by source timestamp in this clock domain")
     parser.add_argument("--manifest", type=Path, help="Deployment robonix_manifest.yaml")
     parser.add_argument("--config", type=Path, help="Optional recorder YAML with stream selection")
+    parser.add_argument("--rtdl-socket", type=Path, metavar="PATH",
+                        help="Record RTDL plans and execution events from Pilot's Unix socket")
     parser.add_argument("--duration", type=float, help="Seconds to record after preflight (default: until stopped)")
     parser.add_argument("--startup-timeout", type=float, default=10, help="First sample timeout in seconds")
     parser.add_argument("--refresh", type=float, default=2, help="Atlas refresh interval in seconds")

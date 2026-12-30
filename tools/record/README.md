@@ -32,6 +32,21 @@ Choose a new output directory for each session. The duration starts after prefli
 
 To record motion in Webots, start the recorder without a duration. Wait for the recording message, then submit a navigation task to Pilot with `rbnx ask --json` in a second terminal. Use a reachable goal on the active map. Keep recording until Pilot reports the navigation result and odometry shows the robot has stopped. Press Ctrl+C in the recorder terminal to finalize the video. The recorder never issues motion commands.
 
+## Record RTDL plans with sensor data
+
+Set `ROBONIX_RTDL_SOCKET` before starting [Pilot](../../system/pilot/README.md#recording-rtdl-plans) or running `rbnx boot`. Use an existing private directory, for example `export ROBONIX_RTDL_SOCKET="$XDG_RUNTIME_DIR/pilot.sock"`. Run the recorder as the same user and pass the socket path explicitly. Without `--rtdl-socket`, the recorder only collects sensor data.
+
+```bash
+robonix-record --manifest "$manifest" --config "$config" --rtdl-socket "$ROBONIX_RTDL_SOCKET" --output /data/office-task
+```
+
+Wait for the recording message before submitting tasks. The recorder checks the socket subscription during preflight. It receives new events from all sessions on this Pilot. Plan arguments, results and replies can contain private data even after the recorder removes the session token and redacts common credential fields in JSON.
+
+- `task/rtdl_plans.jsonl` contains each dispatched plan, including replans, with `session_id`, `plan_id`, `round`, `root_index` and the ordered `nodes` array. Child indices refer to that array.
+- `task/rtdl_events.jsonl` contains status, task state, node state, batch result and final text events. The `event` field names the payload field. Match node states and batch results by `session_id` and `plan_id`. Both files use the same elapsed `start_ns` as `time_index.csv` and include `turn_id` when Pilot reports it.
+
+Wait for Pilot's final reply and each plan's batch result before stopping. A final reply can arrive while a tree is still running. The `rtdl` entry in `qc.json` counts plans and events separately from sensor samples. It lists unfinished turns in `open_turns` and plans missing a batch result in `open_plans`. Either prevents publication of the manifest, as does a disconnect, malformed event or missing plan. A session with no tasks can still pass.
+
 ## Play a camera stream
 
 Each RGB camera writes H.264 video directly to `streams/<stream_id>/part_000/video.mp4`. After stopping, open the file in a video player. Use `video_frame` (zero-based) and `video_pts_us` (microseconds from the first frame of this part) in `images_index.csv` or `time_index.csv` to locate a frame. Presentation times follow the monotonic receive intervals. Repeated device timestamps remain in the index. A new part starts at frame zero.

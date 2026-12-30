@@ -30,6 +30,8 @@ mod memory;
 mod pb;
 mod planner;
 mod prompt;
+#[cfg(unix)]
+mod rtdl_socket;
 mod rtdl_stream;
 mod runtime_state;
 mod service;
@@ -334,7 +336,8 @@ async fn main() -> Result<()> {
         cfg.vlm.clone(),
         vlm,
         history_budget,
-    );
+    )
+    .await;
     let server_shutdown = lifecycle.subscribe_shutdown();
     let server_lifecycle = lifecycle.clone();
     let mut server_task = tokio::spawn(async move {

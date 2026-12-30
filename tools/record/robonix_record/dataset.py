@@ -31,7 +31,7 @@ def _publish(path, data):
 class Dataset:
     """The final manifest is the commit point for a verified session."""
 
-    def __init__(self, root: Path, robot_id: str, skipped: list[dict]):
+    def __init__(self, root: Path, robot_id: str, skipped: list[dict], *, rtdl=None):
         self.root = root
         root.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.lock = threading.Lock()
@@ -46,6 +46,9 @@ class Dataset:
         self.rows.writeheader()
         self.events = (root / "recording_events.jsonl").open("x", encoding="utf-8", buffering=1)
         self.meta = {"robot_id": robot_id, "time_basis": "receive"}
+        self.rtdl_qc = rtdl.qc if rtdl else None
+        if rtdl:
+            self.meta.update(rtdl_plans="task/rtdl_plans.jsonl", rtdl_events="task/rtdl_events.jsonl")
 
     def start(self):
         self.start_ns = time.monotonic_ns()
@@ -125,6 +128,8 @@ class Dataset:
         qc = {"complete": complete, "streams": self.stats, "problems": self.problems,
               "problem_count": self.problem_count,
               "duration_ns": stop_ns - self.start_ns, "samples": sum(indexed.values())}
+        if self.rtdl_qc is not None:
+            qc["rtdl"] = self.rtdl_qc
         (self.root / "qc.json").write_text(json.dumps(qc, indent=2, ensure_ascii=False) + "\n",
                                            encoding="utf-8")
         if complete:

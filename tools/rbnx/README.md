@@ -163,6 +163,7 @@ Explicit `system.pilot.vlm` config wins over the catalog. A `vlm` block with onl
 `rbnx build` and `rbnx boot` apply the deployment's top-level `env` before checking `status`. For example, `env: {FEATURE_STATE: disabled}` disables entries with `status: ${FEATURE_STATE}`.
 
 - `ROBONIX_ATLAS` — atlas endpoint, default `localhost:50051`.
+- `ROBONIX_RTDL_SOCKET` — optional Unix socket path for [recording Pilot plans](../../tools/record/README.md). Set it before `rbnx boot` and pass the same socket to `robonix-record --rtdl-socket`.
 - `ROBONIX_SESSION_TOKEN` — Keystone session token for automation. It takes precedence over the saved login.
 - `ROBONIX_LIAISON_REQUIRE_KEYSTONE`, `ROBONIX_PILOT_REQUIRE_KEYSTONE`, and `ROBONIX_EXECUTOR_REQUIRE_KEYSTONE` override the corresponding component's manifest setting.
 - `ROBONIX_LLM_CATALOG` — model catalog path; overrides the manifest path and the user-level default.

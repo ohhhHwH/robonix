@@ -211,11 +211,14 @@ pub struct PilotServiceImpl {
     /// Process-global RTDL plan-id counter. Executor's active table is global,
     /// so ids must be unique across sessions as well as turns.
     plan_seq: Arc<AtomicU64>,
+    /// Subscribers observe all turns without taking over a caller's reply stream.
+    #[cfg(unix)]
+    rtdl_events: Option<crate::rtdl_socket::Events>,
 }
 
 impl PilotServiceImpl {
     #[allow(dead_code)]
-    pub fn new(
+    pub async fn new(
         atlas: AtlasClient,
         provider_id: String,
         require_keystone: bool,
@@ -223,10 +226,10 @@ impl PilotServiceImpl {
         history_budget: HistoryBudget,
     ) -> Self {
         let catalog = Arc::new(RuntimeCatalog::from_client(vlm, history_budget));
-        Self::from_catalog(atlas, provider_id, require_keystone, catalog)
+        Self::from_catalog(atlas, provider_id, require_keystone, catalog).await
     }
 
-    pub fn new_with_config(
+    pub async fn new_with_config(
         atlas: AtlasClient,
         provider_id: String,
         require_keystone: bool,
@@ -235,10 +238,10 @@ impl PilotServiceImpl {
         history_budget: HistoryBudget,
     ) -> Self {
         let catalog = Arc::new(RuntimeCatalog::new(default_vlm_cfg, vlm, history_budget));
-        Self::from_catalog(atlas, provider_id, require_keystone, catalog)
+        Self::from_catalog(atlas, provider_id, require_keystone, catalog).await
     }
 
-    fn from_catalog(
+    async fn from_catalog(
         atlas: AtlasClient,
         provider_id: String,
         require_keystone: bool,
@@ -259,6 +262,8 @@ impl PilotServiceImpl {
             steers: Arc::new(Mutex::new(HashMap::new())),
             seen_task_ids: Arc::new(Mutex::new(HashMap::new())),
             plan_seq: Arc::new(AtomicU64::new(0)),
+            #[cfg(unix)]
+            rtdl_events: crate::rtdl_socket::start().await,
         }
     }
 
@@ -854,8 +859,17 @@ impl RobonixSystemPilot for PilotServiceImpl {
         let (tx, mut internal_rx) = tokio::sync::mpsc::channel::<Result<PilotEvent, Status>>(64);
         let rx = subscribe_turn_events(&candidate_events, &candidate_reply_generation);
         let relay_events = candidate_events.clone();
+        #[cfg(unix)]
+        let recording = self
+            .rtdl_events
+            .clone()
+            .map(|tx| (tx, task.session_id.clone()));
         tokio::spawn(async move {
             while let Some(item) = internal_rx.recv().await {
+                #[cfg(unix)]
+                if let Some((events, session_id)) = &recording {
+                    crate::rtdl_socket::publish(events, session_id, &item);
+                }
                 let _ = relay_events.send(item);
             }
         });

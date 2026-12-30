@@ -59,7 +59,15 @@ The crate exposes `config` so `rbnx` preflight uses Pilot's own CLI, environment
 - `ROBONIX_PILOT_VLM_IDLE_TIMEOUT_SECS`: maximum time without a VLM stream event before Pilot cancels any submitted plan (see the retry limits below). Defaults to `30` seconds and is clamped to `5..=300`. Non-empty `reasoning_content` deltas refresh this timer but are not appended to the assistant JSON.
 - `ROBONIX_SESSION_DIR`: where session transcripts are kept (see Session transcripts). `rbnx boot` sets it; defaults to `./sessions`.
 
-With a model catalog configured, `rbnx boot` restricts Pilot's inherited environment to the shared [runtime settings](../../pylib/robonix-api/robonix_api/llm/runtime_env.txt) and catalog key names; a `VLM_API_KEY`/`MEMGRAPH_LLM_API_KEY` travels only with its own endpoint. An explicit `ROBONIX_VLM_API_KEY` is retained when Pilot selects it. CLI and file configuration keep their precedence.
+With a model catalog configured, `rbnx boot` restricts Pilot's inherited environment to the shared [runtime settings](../../pylib/robonix-api/robonix_api/llm/runtime_env.txt), `ROBONIX_RTDL_SOCKET` and catalog key names. Each `VLM_API_KEY` or `MEMGRAPH_LLM_API_KEY` travels only with its own endpoint. An explicit `ROBONIX_VLM_API_KEY` is retained when Pilot selects it. CLI and file configuration keep their precedence.
+
+## Recording RTDL plans
+
+On Unix, set `ROBONIX_RTDL_SOCKET` to a socket path in an existing directory owned by Pilot's user with no group or other write access. Pilot creates the socket with mode `0600` and accepts up to eight readers running as that user. An unset or empty variable disables recording. If the listener fails to start, Pilot logs a warning and continues.
+
+Connect before submitting a task. A four-byte zero marks the start of the subscription. Each subsequent frame contains a big-endian unsigned 32-bit byte count followed by a protobuf `PilotEvent`. The stream includes all sessions' planning events except text chunks, including each dispatched tree and replan. Pilot clears `Plan.auth_session_token` and reports stream errors as a failed status with the gRPC code. Arguments, results and final replies can still contain private data.
+
+Pilot disconnects a reader that falls behind the 128-event buffer, blocks a write for five seconds or encounters a frame over 64 MiB. Treat a disconnect as a gap in the recording. Reconnecting only delivers new events.
 
 ## Context capacity: automatic, visible, and overrideable
 
